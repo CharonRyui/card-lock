@@ -26,7 +26,7 @@ impl Cli {
 pub(crate) enum Action {
     /// Acquire all requested cards and run a command, without queuing.
     #[command(
-        after_help = "Example: npu-lock run --devices 0,2 --name alice/eval --estimate 2h -- python eval.py"
+        after_help = "Example: npu-lock run -d/--devices 0,2 -n/--name alice/eval -t/--estimate 2h -- python eval.py"
     )]
     Run(RunArgs),
     /// Show available, occupied, and blocked cards.
@@ -46,13 +46,17 @@ pub(crate) enum Action {
 #[derive(Args)]
 pub(crate) struct RunArgs {
     /// Comma-separated list of host NPU IDs.
-    #[arg(long, value_name = "IDS", value_parser = parse_device_list)]
+    #[arg(long, short='d',value_name = "IDS", value_parser = parse_device_list)]
     devices: DeviceList,
     /// Display name, for example alice/eval.
-    #[arg(long, value_name = "TASK")]
+    #[arg(
+        long,
+        short = 'n',
+        value_name = "TASK (recommended format: user-name/task-name)"
+    )]
     name: String,
     /// Expected duration (e.g. 2h30m); does not limit runtime.
-    #[arg(long, value_name = "DURATION")]
+    #[arg(long, short = 't', value_name = "DURATION (only for hint)")]
     estimate: String,
     /// Command and arguments to run after `--`.
     #[arg(last = true, required = true, value_name = "COMMAND")]
