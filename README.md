@@ -4,12 +4,21 @@
 
 ## 部署
 
-需要 Linux、Rust 1.85+、C 编译器（编译内置 SQLite）、systemd **250+**（需要 `ExitType=cgroup`）和可用的 systemd 用户管理器。cgroup v1 要求目标系统仍启用 legacy 层级；上游 systemd 258 已移除 cgroup v1 支持。先检查 `systemctl --version`，并在目标机验收，不要在低版本上降级为仅跟踪主进程。
+目标机需要 Linux、systemd **250+**（需要 `ExitType=cgroup`）和可用的 systemd 用户管理器。cgroup v1 要求目标系统仍启用 legacy 层级；上游 systemd 258 已移除 cgroup v1 支持。先检查 `systemctl --version`，并在目标机验收，不要在低版本上降级为仅跟踪主进程。
+
+ARM64 构建机需要 Rust 1.85+、Zig 和 `cargo-zigbuild`。直接从 Cargo 交叉编译，生成静态链接的 Linux ARM64 二进制：
 
 ```bash
-cargo build --release --locked
+cargo install cargo-zigbuild --locked  # 已安装可跳过
+rustup target add aarch64-unknown-linux-musl
+cargo zigbuild --release --locked --target aarch64-unknown-linux-musl
+```
+
+把 `target/aarch64-unknown-linux-musl/release/npu-lock` 和 `deploy/` 复制到目标机，再执行：
+
+```bash
 getent group npu-lock >/dev/null || sudo groupadd --system npu-lock
-sudo install -o root -g root -m 0755 target/release/npu-lock /usr/local/bin/npu-lock
+sudo install -o root -g root -m 0755 ./npu-lock /usr/local/bin/npu-lock
 sudo install -o root -g root -m 0644 deploy/npu-lock.{socket,service} /etc/systemd/system/
 sudo install -o root -g root -m 0644 deploy/npu-lock.conf /etc/npu-lock.conf
 sudoedit /etc/npu-lock.conf  # NPU_LOCK_DEVICES 改成实际纳管卡号
