@@ -1,0 +1,492 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, SecondsFormat, Utc};
+
+use crate::locks;
+use crate::manager::{Manager, Observation};
+use crate::protocol::{self, Card, Phase, Registration, Reply, Request, State, Task};
+use crate::registry::Registry;
+use crate::{parse_devices, validate_devices, validate_task};
+
+const DIRECTORY: &str = "/run/npu-lock";
+const MAX_CONNECTIONS: usize = 32;
+const REVIEW_INTERVAL: Duration = Duration::from_secs(2);
+
+struct Broker {
+    manager: Manager,
+    state: Mutex<Book>,
+}
+
+struct Book {
+    directory: PathBuf,
+    devices: Vec<u32>,
+    registry: Option<Registry>,
+    tasks: Vec<Registration>,
+    observations: BTreeMap<String, Observation>,
+}
+
+impl Book {
+    fn open(directory: PathBuf, devices: Vec<u32>) -> Result<Self> {
+        locks::check_directory(&directory)?;
+        let existing_locks = fs::read_dir(&directory)?
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                let name = entry.file_name();
+                name.to_str()
+                    .is_some_and(|name| name.starts_with("card-") && name.ends_with(".lock"))
+            });
+        let (registry, tasks) = match Registry::open(
+            &directory.join("registry.sqlite3"),
+            existing_locks,
+        )
+        .and_then(|registry| {
+            let tasks = registry.read()?;
+            Ok((registry, tasks))
+        }) {
+            Ok((registry, tasks)) => (Some(registry), tasks),
+            Err(error) => {
+                eprintln!(
+                    "npu-lock daemon: registry unavailable; all configured cards blocked: {error:#}"
+                );
+                (None, Vec::new())
+            }
+        };
+        if registry.is_some() {
+            for card in &devices {
+                locks::lock(&card_path(&directory, *card), true)?;
+            }
+        }
+        Ok(Self {
+            directory,
+            devices,
+            registry,
+            tasks,
+            observations: BTreeMap::new(),
+        })
+    }
+
+    fn ensure_devices(&self, devices: &[u32]) -> Result<()> {
+        validate_devices(devices)?;
+        for card in devices {
+            ensure!(
+                self.devices.binary_search(card).is_ok(),
+                "NPU {card} is not managed by this daemon"
+            );
+        }
+        Ok(())
+    }
+
+    fn card(&self, id: u32) -> Card {
+        let mut row = Card {
+            id,
+            state: State::Blocked,
+            task: None,
+            reason: None,
+        };
+        if self.registry.is_none() {
+            row.reason = Some("registration database unavailable; see daemon journal".into());
+            return row;
+        }
+        if let Some(task) = self
+            .tasks
+            .iter()
+            .find(|task| task.task.devices.contains(&id))
+        {
+            row.task = Some(task.clone());
+            let observation = self.observations.get(&task.identity.invocation);
+            row.reason = Some(
+                match (task.phase, observation) {
+                    (Phase::Starting, Some(Observation::Unknown(reason))) => reason,
+                    (Phase::Starting, _) => "startup handoff pending or being recovered",
+                    (_, Some(Observation::Unknown(reason))) => reason,
+                    (_, Some(Observation::Matching { stored, .. }))
+                        if *stored != task.task.devices.len() =>
+                    {
+                        "task is live but systemd did not report all lock descriptors"
+                    }
+                    (_, Some(Observation::Matching { stopping, .. })) => {
+                        match locks::lock(&card_path(&self.directory, id), false) {
+                            Ok(None) if !stopping => {
+                                row.state = State::Busy;
+                                "occupied"
+                            }
+                            Ok(None) => "task is stopping; waiting for worker exit",
+                            Ok(Some(_)) => "live task has no kernel lock for this card",
+                            Err(_) => "could not check kernel lock",
+                        }
+                    }
+                    (_, Some(Observation::Ended)) => {
+                        "task ended; waiting for all kernel locks to be released"
+                    }
+                    _ => "awaiting systemd reconciliation",
+                }
+                .into(),
+            );
+            return row;
+        }
+        match locks::lock(&card_path(&self.directory, id), false) {
+            Ok(Some(_)) => row.state = State::Free,
+            Ok(None) => row.reason = Some("kernel lock has no matching registration".into()),
+            Err(_) => row.reason = Some("could not check kernel lock".into()),
+        }
+        row
+    }
+
+    fn transact<T>(&mut self, change: impl FnOnce(&mut Registry) -> Result<T>) -> Result<T> {
+        let result = change(
+            self.registry
+                .as_mut()
+                .context("registration database unavailable")?,
+        );
+        if let Err(error) = &result {
+            eprintln!("npu-lock daemon: storage operation failed; blocking all cards: {error:#}");
+            self.registry = None;
+        }
+        result.context("registry operation failed; see daemon journal")
+    }
+}
+
+fn card_path(directory: &Path, card: u32) -> PathBuf {
+    directory.join(format!("card-{card}.lock"))
+}
+
+impl Broker {
+    fn reconcile(&self) {
+        let tasks = self.state.lock().unwrap().tasks.clone();
+        for task in tasks {
+            let observation = self.manager.observe(&task.identity);
+            let mut state = self.state.lock().unwrap();
+            let id = &task.identity.invocation;
+            if state.registry.is_none()
+                || !state
+                    .tasks
+                    .iter()
+                    .any(|current| current.identity == task.identity && current.phase == task.phase)
+            {
+                continue;
+            }
+            if observation == Observation::Ended {
+                // Hold the probes until the registry update is committed.
+                let probes = task
+                    .task
+                    .devices
+                    .iter()
+                    .map(|&card| locks::lock(&card_path(&state.directory, card), false))
+                    .collect::<Result<Option<Vec<File>>>>();
+                if let Ok(Some(_probes)) = probes {
+                    if state.transact(|registry| registry.remove(&task)).is_ok() {
+                        state
+                            .tasks
+                            .retain(|current| &current.identity.invocation != id);
+                        state.observations.remove(id);
+                    }
+                    continue;
+                }
+            }
+            state.observations.insert(id.to_owned(), observation);
+        }
+    }
+
+    fn acquire(&self, socket: &UnixStream, peer: libc::ucred, task: Task) -> Result<()> {
+        validate_task(&task)?;
+        // No user-supplied service name or PID is accepted by this interface.
+        let identity = self.manager.identify(peer)?;
+        let (registration, files) = {
+            let mut state = self.state.lock().unwrap();
+            state.ensure_devices(&task.devices)?;
+            ensure!(
+                !state
+                    .tasks
+                    .iter()
+                    .any(|task| task.identity.invocation == identity.invocation),
+                "this service invocation is already registered"
+            );
+            let mut files = Vec::new();
+            for &id in &task.devices {
+                let row = state.card(id);
+                if row.state != State::Free {
+                    drop(files);
+                    drop(state);
+                    return protocol::write(socket, &Reply::Busy(row));
+                }
+                let Some(file) = locks::lock(&card_path(&state.directory, id), false)? else {
+                    let row = state.card(id);
+                    drop(files);
+                    drop(state);
+                    return protocol::write(socket, &Reply::Busy(row));
+                };
+                files.push(file);
+            }
+            let registration = Registration {
+                identity,
+                task,
+                started: DateTime::<Utc>::from(std::time::SystemTime::now())
+                    .to_rfc3339_opts(SecondsFormat::Secs, true),
+                phase: Phase::Starting,
+            };
+            state.transact(|registry| registry.insert(&registration))?;
+            state.tasks.push(registration.clone());
+            (registration, files)
+        };
+        protocol::write(socket, &Reply::Grant(files.len()))?;
+        protocol::send_fds(
+            socket,
+            b"L",
+            &files.iter().map(AsRawFd::as_raw_fd).collect::<Vec<_>>(),
+        )?;
+        ensure!(
+            matches!(protocol::read(socket)?, Request::Ready),
+            "expected lock handoff acknowledgement"
+        );
+        // Drop our copies first: the probes must see the manager's own locks.
+        drop(files);
+        let observation = self.manager.observe(&registration.identity);
+        ensure!(
+            matches!(observation, Observation::Matching { main_pid, stored, stopping: false } if main_pid == peer.pid as u32 && stored == registration.task.devices.len()),
+            "systemd handoff could not be verified; command not started"
+        );
+        let mut state = self.state.lock().unwrap();
+        ensure!(state.tasks.iter().any(|task| task.identity == registration.identity && task.phase == Phase::Starting), "registration changed before launch");
+        for &card in &registration.task.devices {
+            ensure!(
+                locks::lock(&card_path(&state.directory, card), false)?.is_none(),
+                "systemd lock missing for NPU {card}"
+            );
+        }
+        state.transact(|registry| {
+            registry.set_phase(std::slice::from_ref(&registration), Phase::Running)
+        })?;
+        state
+            .tasks
+            .iter_mut()
+            .find(|task| task.identity == registration.identity)
+            .unwrap()
+            .phase = Phase::Running;
+        state
+            .observations
+            .insert(registration.identity.invocation, observation);
+        protocol::write(socket, &Reply::Ready)
+    }
+
+    fn selection(state: &Book, devices: &[u32]) -> Result<Vec<Registration>> {
+        state.ensure_devices(devices)?;
+        ensure!(
+            state.registry.is_some(),
+            "registry unavailable; cannot safely purge"
+        );
+        let mut selected = BTreeSet::new();
+        let mut tasks = Vec::new();
+        for &card in devices {
+            let row = state.card(card);
+            let Some(task) = row.task else {
+                ensure!(
+                    row.state == State::Free,
+                    "NPU {card} has no verifiable registered task; see status"
+                );
+                continue;
+            };
+            if selected.insert(task.identity.invocation.clone()) {
+                tasks.push(task);
+            }
+        }
+        Ok(tasks)
+    }
+
+    fn purge(&self, socket: &UnixStream, peer: libc::ucred, devices: Vec<u32>) -> Result<()> {
+        ensure!(peer.uid == 0, "purge requires root");
+        let tasks = Self::selection(&self.state.lock().unwrap(), &devices)?;
+        for task in &tasks {
+            ensure!(
+                matches!(
+                    self.manager.observe(&task.identity),
+                    Observation::Matching { .. }
+                ),
+                "cannot verify {}; no tasks were stopped",
+                task.identity.unit
+            );
+        }
+        protocol::write(socket, &Reply::Preview(tasks.clone()))?;
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        socket.set_read_timeout(Some(Duration::from_secs(60)))?;
+        if !matches!(protocol::read(socket)?, Request::Confirm(true)) {
+            return Ok(());
+        }
+        for task in &tasks {
+            ensure!(
+                matches!(
+                    self.manager.observe(&task.identity),
+                    Observation::Matching { .. }
+                ),
+                "purge preview is stale; no tasks were stopped"
+            );
+        }
+        {
+            let state = self.state.lock().unwrap();
+            let current = Self::selection(&state, &devices)?;
+            ensure!(
+                current
+                    .iter()
+                    .map(|task| &task.identity)
+                    .eq(tasks.iter().map(|task| &task.identity)),
+                "purge preview is stale; no tasks were stopped"
+            );
+            // Registered tasks continue to block grants until confirmed ended.
+            // No durable 'stop pending' flag can get stuck if this daemon dies
+            // between confirming the preview and submitting the stop request.
+        }
+        // Stop requests are intentionally scoped to the original assignments.
+        // If one request fails after others succeed, report the partial result.
+        let mut failures = Vec::new();
+        for task in &tasks {
+            if let Err(error) = self.manager.stop(&task.identity) {
+                failures.push(format!("{}: {error}", task.identity.unit));
+            }
+        }
+        ensure!(
+            failures.is_empty(),
+            "some stop requests failed (others may have been sent): {}",
+            failures.join("; ")
+        );
+        protocol::write(socket, &Reply::Stopping)
+    }
+
+    fn serve(&self, socket: &UnixStream) -> Result<()> {
+        socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(1)))?;
+        let peer = protocol::credentials(socket)?;
+        match protocol::read(socket)? {
+            Request::Acquire(task) => self.acquire(socket, peer, task),
+            Request::Purge(devices) => self.purge(socket, peer, devices),
+            Request::Status => {
+                let state = self.state.lock().unwrap();
+                let cards = state.devices.iter().map(|&card| state.card(card)).collect();
+                drop(state);
+                protocol::write(socket, &Reply::Status(cards))
+            }
+            _ => bail!("unexpected initial request"),
+        }
+    }
+}
+
+struct ConnectionSlot(Arc<AtomicUsize>);
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn run() -> Result<()> {
+    // SAFETY: these calls only read the daemon's IDs.
+    ensure!(
+        unsafe { libc::geteuid() } == 0,
+        "daemon requires the system npu-lock.socket (root only)"
+    );
+    ensure!(
+        std::env::var("LISTEN_PID")
+            .ok()
+            .and_then(|pid| pid.parse::<u32>().ok())
+            == Some(std::process::id())
+            && std::env::var("LISTEN_FDS").as_deref() == Ok("1")
+            && std::env::var("LISTEN_FDNAMES").as_deref() == Ok("control"),
+        "start the daemon using npu-lock.socket, not directly"
+    );
+    // SAFETY: fcntl checks descriptor validity before it is adopted.
+    ensure!(
+        unsafe { libc::fcntl(3, libc::F_GETFD) } >= 0,
+        "missing inherited listener"
+    );
+    // SAFETY: socket activation hands ownership of this descriptor to the daemon.
+    let listener = unsafe { UnixListener::from_raw_fd(3) };
+    ensure!(
+        listener.local_addr()?.as_pathname() == Some(Path::new(protocol::SOCKET))
+            && is_listening(&listener)?,
+        "unexpected inherited socket"
+    );
+    // SAFETY: the descriptor is live, and F_SETFD takes an integer flag.
+    ensure!(
+        unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } >= 0,
+        "could not mark listener close-on-exec"
+    );
+    let directory = PathBuf::from(DIRECTORY);
+    locks::check_directory(&directory)?;
+    let _singleton = locks::lock(&directory.join("daemon.lock"), true)?
+        .context("another npu-lock daemon is running")?;
+    let devices = parse_devices(
+        &std::env::var("NPU_LOCK_DEVICES").context("set NPU_LOCK_DEVICES in /etc/npu-lock.conf")?,
+    )?;
+    let broker = Arc::new(Broker {
+        manager: Manager::new()?,
+        state: Mutex::new(Book::open(directory, devices)?),
+    });
+    // Journal entries block grants until the background pass verifies them.
+    let recovery = Arc::clone(&broker);
+    thread::spawn(move || {
+        loop {
+            recovery.reconcile();
+            thread::sleep(REVIEW_INTERVAL);
+        }
+    });
+    let connections = Arc::new(AtomicUsize::new(0));
+    for socket in listener.incoming() {
+        let socket = match socket {
+            Ok(socket) => socket,
+            Err(error) => {
+                eprintln!("npu-lock daemon: accept: {error}");
+                continue;
+            }
+        };
+        if connections.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
+            connections.fetch_sub(1, Ordering::Relaxed);
+            let _ = socket.set_write_timeout(Some(Duration::from_millis(50)));
+            let _ = protocol::write(
+                &socket,
+                &Reply::Error("daemon connection limit reached; retry".into()),
+            );
+            continue;
+        }
+        let slot = ConnectionSlot(Arc::clone(&connections));
+        let broker = Arc::clone(&broker);
+        thread::Builder::new()
+            .spawn(move || {
+                let _slot = slot;
+                if let Err(error) = broker.serve(&socket) {
+                    let _ = protocol::write(&socket, &Reply::Error(format!("{error:#}")));
+                }
+            })
+            .context("spawning connection handler")?;
+    }
+    Ok(())
+}
+
+fn is_listening(listener: &UnixListener) -> std::io::Result<bool> {
+    let mut value = 0i32;
+    let mut len = std::mem::size_of_val(&value) as libc::socklen_t;
+    // SAFETY: getsockopt writes the option value to the supplied buffer.
+    let rc = unsafe {
+        libc::getsockopt(
+            listener.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTCONN,
+            (&mut value as *mut i32).cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        Ok(value != 0)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}

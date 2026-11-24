@@ -1,29 +1,30 @@
+mod client;
+mod daemon;
 mod locks;
+mod manager;
+mod protocol;
+mod registry;
 mod systemd;
+mod ui;
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::{ffi::OsStrExt, process::CommandExt};
-use std::path::Path;
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-const LOCK_DIR: &str = "/run/npu-lock";
+use protocol::{MAX_CARDS, Task};
 const ERROR: u8 = 125;
 const BUSY: u8 = 75;
-const MAX_CARDS: usize = 64;
-const HELP: &str = "Usage: npu-lock run --devices 0,2 --name TASK --estimate 2h30m -- COMMAND [ARG ...]\n\nCooperative, non-queuing NPU lock. The estimate does not limit the runtime.";
+const HELP: &str = "Usage: npu-lock run --devices 0,2 --name TASK --estimate 2h30m -- COMMAND [ARG ...]\n       npu-lock status\n       npu-lock purge --devices 0,2\n\nCooperative, non-queuing NPU lock. The estimate does not limit the runtime.";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Job {
-    devices: Vec<u32>,
-    name: String,
-    estimate: String,
+    task: Task,
     argv: Vec<OsString>,
     cwd: OsString,
-    lock_dir: OsString,
     env: Vec<(OsString, OsString)>,
 }
 
@@ -31,7 +32,7 @@ fn main() -> ExitCode {
     match entry(std::env::args_os().skip(1)) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("npu-lock: {error:#}");
+            ui::error(&format!("{error:#}"));
             ExitCode::from(ERROR)
         }
     }
@@ -54,9 +55,42 @@ fn entry(mut args: impl Iterator<Item = OsString>) -> Result<u8> {
                 return Ok(0);
             }
             let job = parse_job(args).context(HELP)?;
+            ensure!(
+                unsafe { libc::geteuid() } != 0,
+                "run as the submitting user, not root"
+            );
             systemd::run(&job)
         }
+        Some("status") => {
+            ensure!(args.next().is_none(), "usage: npu-lock status");
+            client::status()?;
+            Ok(0)
+        }
+        Some("purge") => {
+            ensure!(
+                args.next().is_some_and(|arg| arg == "--devices"),
+                "usage: npu-lock purge --devices 0,2"
+            );
+            let devices = args.next().context("--devices is required")?;
+            ensure!(args.next().is_none(), "usage: npu-lock purge --devices 0,2");
+            client::purge(parse_devices(
+                devices.to_str().context("invalid device list")?,
+            )?)?;
+            Ok(0)
+        }
+        Some("daemon") => {
+            ensure!(
+                args.next().is_none(),
+                "daemon is started by npu-lock.socket"
+            );
+            daemon::run()?;
+            Ok(0)
+        }
         Some("__worker") => {
+            ensure!(
+                unsafe { libc::geteuid() } != 0,
+                "worker must run as the submitting user, not root"
+            );
             let spec = args.next().context("missing internal launch request")?;
             ensure!(args.next().is_none(), "invalid internal launch request");
             worker(systemd::read_job(&spec)?)
@@ -91,34 +125,15 @@ fn parse_job(args: Vec<OsString>) -> Result<Job> {
                 .map_err(|_| anyhow!("non-UTF-8 value for {flag:?}"))?,
         );
     }
-    let cards = devices.context("--devices is required")?;
-    let mut devices = cards
-        .split(',')
-        .map(|id| {
-            ensure!(
-                !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()),
-                "invalid NPU ID {id:?}"
-            );
-            id.parse::<u32>()
-                .with_context(|| format!("invalid NPU ID {id:?}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    ensure!(
-        devices.len() <= MAX_CARDS,
-        "at most {MAX_CARDS} cards per task"
-    );
-    devices.sort_unstable();
-    ensure!(
-        devices.windows(2).all(|pair| pair[0] != pair[1]),
-        "duplicate NPU ID"
-    );
+    let devices = parse_devices(&devices.context("--devices is required")?)?;
     let name = name.context("--name is required")?;
-    ensure!(
-        !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control),
-        "task name must be nonempty, at most 256 bytes and contain no control characters"
-    );
     let estimate = estimate.context("--estimate is required")?;
-    validate_estimate(&estimate)?;
+    let task = Task {
+        devices,
+        name,
+        estimate,
+    };
+    validate_task(&task)?;
     let argv: Vec<_> = args.collect();
     ensure!(
         argv.first().is_some_and(|arg| !arg.is_empty()),
@@ -132,23 +147,57 @@ fn parse_job(args: Vec<OsString>) -> Result<Job> {
             )
         })
         .collect();
-    let lock_dir = std::env::var_os("NPU_LOCK_DIR").unwrap_or_else(|| LOCK_DIR.into());
-    ensure!(
-        Path::new(&lock_dir).is_absolute(),
-        "lock directory must be absolute"
-    );
     Ok(Job {
-        devices,
-        name,
-        estimate,
+        task,
         argv,
         cwd: std::env::current_dir()?.into_os_string(),
-        lock_dir,
         env,
     })
 }
 
+fn parse_devices(cards: &str) -> Result<Vec<u32>> {
+    let mut devices = cards
+        .split(',')
+        .map(|id| {
+            ensure!(
+                !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()),
+                "invalid NPU ID {id:?}"
+            );
+            id.parse::<u32>()
+                .with_context(|| format!("invalid NPU ID {id:?}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    devices.sort_unstable();
+    validate_devices(&devices)?;
+    Ok(devices)
+}
+
+fn validate_devices(devices: &[u32]) -> Result<()> {
+    ensure!(
+        (1..=MAX_CARDS).contains(&devices.len()),
+        "specify 1 to {MAX_CARDS} NPU IDs"
+    );
+    ensure!(
+        devices.windows(2).all(|pair| pair[0] < pair[1]),
+        "duplicate NPU ID or unsorted device list"
+    );
+    Ok(())
+}
+
+fn validate_task(task: &Task) -> Result<()> {
+    validate_devices(&task.devices)?;
+    ensure!(
+        !task.name.trim().is_empty()
+            && task.name.len() <= 128
+            && !task.name.chars().any(|ch| ch.is_control()
+                || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
+        "task name must be nonempty, at most 128 bytes and contain no terminal control characters"
+    );
+    validate_estimate(&task.estimate)
+}
+
 fn validate_estimate(estimate: &str) -> Result<()> {
+    ensure!(estimate.len() <= 64, "--estimate is too large");
     let mut rest = estimate;
     let mut total = 0u64;
     while !rest.is_empty() {
@@ -175,28 +224,11 @@ fn validate_estimate(estimate: &str) -> Result<()> {
 
 fn worker(job: Job) -> Result<u8> {
     let service = systemd::Service::from_environment()?;
-    let files = match locks::acquire(Path::new(&job.lock_dir), &job)? {
-        locks::Acquisition::Held(files) => files,
-        locks::Acquisition::Busy { card, owner } => {
-            let mut stderr = io::stderr().lock();
-            match owner {
-                Some(owner) => writeln!(
-                    stderr,
-                    "npu-lock: NPU {card} is occupied: name={:?}, started={}, estimate={}",
-                    owner.name,
-                    owner.started.escape_debug(),
-                    owner.estimate.escape_debug()
-                )?,
-                None => writeln!(
-                    stderr,
-                    "npu-lock: NPU {card} is occupied (task details unavailable)"
-                )?,
-            }
-            return Ok(BUSY);
-        }
+    let Some(grant) = client::acquire(job.task)? else {
+        return Ok(BUSY);
     };
-    service.store_locks(&files)?;
-    drop(files);
+    service.store_locks(&grant.files)?;
+    grant.ready()?;
     let error = Command::new(&job.argv[0])
         .args(&job.argv[1..])
         .current_dir(job.cwd)

@@ -1,7 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::{SocketAddr, UnixDatagram};
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
-use crate::{ERROR, Job};
+use crate::{ERROR, Job, protocol::send_fds};
 
 const UNIT_ENV: &str = "NPU_LOCK_SYSTEMD_UNIT";
 static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -24,6 +24,7 @@ pub(crate) fn run(job: &Job) -> Result<u8> {
         .context("XDG_RUNTIME_DIR is missing; an active systemd user manager is required")?;
     let mut spec = tempfile::Builder::new()
         .prefix("npu-lock-")
+        .rand_bytes(16)
         .tempfile_in(runtime)
         .context("creating a private launch request")?;
     serde_json::to_writer(&mut spec, job)?;
@@ -38,7 +39,7 @@ pub(crate) fn run(job: &Job) -> Result<u8> {
     // preserves the caller's argv, environment and cwd byte for byte.
     let encoded = URL_SAFE_NO_PAD.encode(spec.path().as_os_str().as_bytes());
 
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
         // SAFETY: the handler does only a lock-free atomic store and runs for
         // the lifetime of this process.
         unsafe {
@@ -47,7 +48,11 @@ pub(crate) fn run(job: &Job) -> Result<u8> {
             })?;
         }
     }
-    let mut launcher = Command::new("systemd-run")
+    let mut launch = Command::new("/usr/bin/systemd-run");
+    if std::env::var_os("NO_COLOR").is_some() {
+        launch.arg("--setenv=NO_COLOR=1");
+    }
+    let mut launcher = launch
         .args([
             "--user",
             "--quiet",
@@ -57,7 +62,7 @@ pub(crate) fn run(job: &Job) -> Result<u8> {
             "--pty",
         ])
         .arg(format!("--unit={unit}"))
-        .arg(format!("--description=npu-lock: {}", job.name))
+        .arg(format!("--description=npu-lock: {}", job.task.name))
         .args([
             "--property=Type=exec",
             "--property=ExitType=cgroup",
@@ -68,7 +73,7 @@ pub(crate) fn run(job: &Job) -> Result<u8> {
         ])
         .arg(format!(
             "--property=FileDescriptorStoreMax={}",
-            job.devices.len()
+            job.task.devices.len()
         ))
         .arg(format!("--setenv={UNIT_ENV}={unit}"))
         .arg("--")
@@ -99,7 +104,7 @@ fn stop(unit: &str) {
     // A terminal signal can arrive while systemd-run is submitting the unit.
     // Retry briefly if the manager did not have a unit to stop yet.
     for _ in 0..20 {
-        if Command::new("systemctl")
+        if Command::new("/usr/bin/systemctl")
             .args(["--user", "stop", unit])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -169,8 +174,11 @@ impl Service {
         wait_for_barrier(&read_end)?;
 
         // The barrier only acknowledges processing, not successful acceptance.
-        let output = Command::new("systemctl")
+        let output = Command::new("/usr/bin/timeout")
             .args([
+                "--kill-after=1s",
+                "3s",
+                "/usr/bin/systemctl",
                 "--user",
                 "show",
                 "-p",
@@ -215,50 +223,6 @@ fn wait_for_barrier(pipe: &OwnedFd) -> Result<()> {
                 );
                 return Ok(());
             }
-        }
-    }
-}
-
-fn send_fds(socket: &UnixDatagram, message: &[u8], fds: &[RawFd]) -> io::Result<()> {
-    let mut data = libc::iovec {
-        iov_base: message.as_ptr().cast_mut().cast(),
-        iov_len: message.len(),
-    };
-    let fd_bytes = std::mem::size_of_val(fds) as libc::c_uint;
-    // SAFETY: the libc helpers compute ancillary buffer sizes for this payload.
-    let capacity = unsafe { libc::CMSG_SPACE(fd_bytes) } as usize;
-    let mut control = vec![0usize; capacity.div_ceil(std::mem::size_of::<usize>())];
-    // SAFETY: a zeroed msghdr is valid; the populated pointers refer to live
-    // buffers, and the aligned control buffer has CMSG_SPACE bytes available.
-    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
-    header.msg_iov = &mut data;
-    header.msg_iovlen = 1;
-    header.msg_control = control.as_mut_ptr().cast();
-    header.msg_controllen = capacity as _;
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&header);
-        (*cmsg).cmsg_len = libc::CMSG_LEN(fd_bytes) as _;
-        (*cmsg).cmsg_level = libc::SOL_SOCKET;
-        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        std::ptr::copy_nonoverlapping(
-            fds.as_ptr().cast::<u8>(),
-            libc::CMSG_DATA(cmsg),
-            fd_bytes as usize,
-        );
-    }
-    loop {
-        // SAFETY: the buffers and descriptors referenced by header are live.
-        let sent = unsafe { libc::sendmsg(socket.as_raw_fd(), &header, libc::MSG_NOSIGNAL) };
-        if sent >= 0 {
-            return if sent as usize == message.len() {
-                Ok(())
-            } else {
-                Err(io::ErrorKind::WriteZero.into())
-            };
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
         }
     }
 }

@@ -1,0 +1,273 @@
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::mem::{size_of, size_of_val};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+pub(crate) const SOCKET: &str = "/run/npu-lock/control.sock";
+pub(crate) const MAX_CARDS: usize = 64;
+const FRAME_LIMIT: usize = 128 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Task {
+    pub(crate) devices: Vec<u32>,
+    pub(crate) name: String,
+    pub(crate) estimate: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Identity {
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) unit: String,
+    pub(crate) invocation: String,
+    pub(crate) group: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Registration {
+    pub(crate) identity: Identity,
+    pub(crate) task: Task,
+    pub(crate) started: String,
+    pub(crate) phase: Phase,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum Phase {
+    Starting,
+    Running,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum State {
+    Free,
+    Busy,
+    Blocked,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Card {
+    pub(crate) id: u32,
+    pub(crate) state: State,
+    pub(crate) task: Option<Registration>,
+    pub(crate) reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum Request {
+    Acquire(Task),
+    Ready,
+    Status,
+    Purge(Vec<u32>),
+    Confirm(bool),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum Reply {
+    Grant(usize),
+    Ready,
+    Busy(Card),
+    Status(Vec<Card>),
+    Preview(Vec<Registration>),
+    Stopping,
+    Error(String),
+}
+
+pub(crate) fn write(stream: &UnixStream, message: &impl Serialize) -> Result<()> {
+    let data = serde_json::to_vec(message)?;
+    ensure!(data.len() <= FRAME_LIMIT, "message too large");
+    (&*stream).write_all(&(data.len() as u32).to_be_bytes())?;
+    (&*stream).write_all(&data)?;
+    Ok(())
+}
+
+pub(crate) fn read<T: DeserializeOwned>(stream: &UnixStream) -> Result<T> {
+    let deadline = Instant::now() + stream.read_timeout()?.unwrap_or(Duration::from_secs(10));
+    let mut size = [0; 4];
+    read_until(stream, &mut size, deadline)?;
+    let len = u32::from_be_bytes(size) as usize;
+    ensure!(len != 0 && len <= FRAME_LIMIT, "invalid message length");
+    let mut data = vec![0; len];
+    read_until(stream, &mut data, deadline)?;
+    Ok(serde_json::from_slice(&data)?)
+}
+
+fn read_until(stream: &UnixStream, mut bytes: &mut [u8], deadline: Instant) -> io::Result<()> {
+    let mut fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    while !bytes.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        // SAFETY: fd is valid storage for one pollfd.
+        let result = unsafe { libc::poll(&mut fd, 1, (remaining.as_millis() as i32).max(1)) };
+        if result == 0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        match (&*stream).read(bytes) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => bytes = &mut bytes[n..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn credentials(stream: &UnixStream) -> io::Result<libc::ucred> {
+    // SAFETY: getsockopt writes a ucred and its length into these buffers.
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 && len as usize == size_of::<libc::ucred>() {
+        Ok(cred)
+    } else if rc != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Err(io::ErrorKind::InvalidData.into())
+    }
+}
+
+fn ancillary(count: usize) -> (Vec<usize>, usize) {
+    // SAFETY: CMSG_SPACE computes metadata size for the bounded fd count.
+    let capacity = unsafe { libc::CMSG_SPACE((count * size_of::<RawFd>()) as _) } as usize;
+    (vec![0; capacity.div_ceil(size_of::<usize>())], capacity)
+}
+
+pub(crate) fn send_fds(socket: &impl AsRawFd, message: &[u8], fds: &[RawFd]) -> io::Result<()> {
+    let (mut control, capacity) = ancillary(fds.len());
+    let mut data = libc::iovec {
+        iov_base: message.as_ptr().cast_mut().cast(),
+        iov_len: message.len(),
+    };
+    // SAFETY: the buffers are aligned, appropriately sized, and live for sendmsg.
+    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+    header.msg_iov = &mut data;
+    header.msg_iovlen = 1;
+    header.msg_control = control.as_mut_ptr().cast();
+    header.msg_controllen = capacity as _;
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&header);
+        (*cmsg).cmsg_len = libc::CMSG_LEN(size_of_val(fds) as _) as _;
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(cmsg).cast(), fds.len());
+    }
+    loop {
+        let rc = unsafe { libc::sendmsg(socket.as_raw_fd(), &header, libc::MSG_NOSIGNAL) };
+        if rc >= 0 {
+            return if rc as usize == message.len() {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::WriteZero.into())
+            };
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+pub(crate) fn receive_fds(socket: &UnixStream, count: usize) -> Result<Vec<File>> {
+    ensure!(
+        (1..=MAX_CARDS).contains(&count),
+        "invalid lock descriptor count"
+    );
+    let (mut control, capacity) = ancillary(count);
+    let mut marker = 0u8;
+    let mut data = libc::iovec {
+        iov_base: (&mut marker as *mut u8).cast(),
+        iov_len: 1,
+    };
+    // SAFETY: the buffers are aligned, appropriately sized, and live for recvmsg.
+    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+    header.msg_iov = &mut data;
+    header.msg_iovlen = 1;
+    header.msg_control = control.as_mut_ptr().cast();
+    header.msg_controllen = capacity as _;
+    let received = loop {
+        let rc = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut header, libc::MSG_CMSG_CLOEXEC) };
+        if rc >= 0 {
+            break rc;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error.into());
+        }
+    };
+    let mut fds = Vec::new();
+    // SAFETY: the kernel populates SCM_RIGHTS with newly owned, valid descriptors.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&header);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let len =
+                    ((*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / size_of::<RawFd>();
+                let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
+                for i in 0..len {
+                    fds.push(File::from_raw_fd(*data.add(i)));
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&header, cmsg);
+        }
+    }
+    ensure!(
+        received == 1
+            && marker == b'L'
+            && header.msg_flags & libc::MSG_CTRUNC == 0
+            && fds.len() == count,
+        "invalid lock descriptor transfer"
+    );
+    Ok(fds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_transferred_descriptor_preserves_the_kernel_lock_until_last_close() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let probe = File::open(file.path()).unwrap();
+        let holder = file.reopen().unwrap();
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        // SAFETY: each descriptor belongs to a live File.
+        let lock =
+            |file: &File| unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(lock(&holder), 0);
+        send_fds(&sender, b"L", &[holder.as_raw_fd()]).unwrap();
+        drop(holder);
+        let received = receive_fds(&receiver, 1).unwrap();
+        assert_eq!(lock(&probe), -1);
+        assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            unsafe { libc::fcntl(received[0].as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC != 0
+        );
+        drop(received);
+        assert_eq!(lock(&probe), 0);
+    }
+}

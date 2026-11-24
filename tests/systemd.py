@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Run against an active systemd user manager; no NPU or root required."""
+"""Run as a normal user against the deployed daemon with test cards 0 and 2 idle."""
 import datetime
 import os
 import pathlib
 import re
 import signal
+import json
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -12,6 +15,22 @@ import time
 
 
 BINARY = str(pathlib.Path(sys.argv[1]).resolve())
+assert os.geteuid() != 0, 'Run the task suite as a regular client, not root'
+
+
+def denied_purge():
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(5)
+        sock.connect('/run/npu-lock/control.sock')
+        data = json.dumps({'Purge': [2]}).encode()
+        sock.sendall(struct.pack('!I', len(data)) + data)
+        buf = sock.makefile('rb')
+        size, = struct.unpack('!I', buf.read(4))
+        assert 'purge requires root' in json.loads(buf.read(size))['Error']
+
+
+denied_purge()
+print('PASS: daemon rejects unauthenticated purge by a normal user')
 WORKER = """
 import os, pathlib, sys, time
 root = pathlib.Path(sys.argv[1])
@@ -27,7 +46,7 @@ if os.fork() != 0:
 for fd in (0, 1, 2):
     os.close(fd)
 (root / 'worker').write_text(str(os.getpid()))
-deadline = time.monotonic() + 20
+deadline = time.monotonic() + 45
 while not (root / 'finish').exists() and time.monotonic() < deadline:
     time.sleep(0.02)
 """
@@ -45,9 +64,7 @@ def until(predicate, timeout=8):
 
 with tempfile.TemporaryDirectory(prefix="npu-lock-test-") as tmp:
     root = pathlib.Path(tmp)
-    for name in ["metadata.lock", "npu-0.lock", "npu-2.lock"]:
-        (root / name).touch()
-    env = dict(os.environ, NPU_LOCK_DIR=tmp, TEST_LITERAL="literal $HOME")
+    env = dict(os.environ, TEST_LITERAL="literal $HOME")
 
     def argv(devices, name, estimate, *cmd):
         return [BINARY, "run", "--devices", devices, "--name", name,
@@ -68,6 +85,7 @@ with tempfile.TemporaryDirectory(prefix="npu-lock-test-") as tmp:
         timestamp = re.search(r'started=([^, ]+)', result.stderr).group(1)
         assert timestamp.endswith('Z')
         datetime.datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
+        assert '\x1b' not in result.stderr
         assert 'NPU 2' in result.stderr and 'name="detached"' in result.stderr, result.stderr
         assert 'estimate=1s' in result.stderr, result.stderr
         assert not (root / 'unexpected').exists()
@@ -87,16 +105,18 @@ with tempfile.TemporaryDirectory(prefix="npu-lock-test-") as tmp:
                  'printf "%s\\n" "$PWD" "$TEST_LITERAL" "$1"; exit 23', 'job', '${HOME}')
     assert result.returncode == 23, result.stderr
     assert result.stdout.splitlines() == [tmp, 'literal $HOME', '${HOME}'], result.stdout
-    assert available('0,2')
+    until(lambda: available('0,2'))
+    status = subprocess.run([BINARY, 'status'], capture_output=True, text=True, check=True, timeout=10)
+    assert 'STARTED (UTC)' in status.stdout and '\x1b' not in status.stdout
     print('PASS: multi-card run, caller environment/cwd/arguments, exit code, normal release')
 
     result = run('0,99', 'missing card', '1h', '/usr/bin/touch', 'unexpected')
-    assert result.returncode == 125 and 'npu-99.lock' in result.stderr, result.stderr
+    assert result.returncode == 125 and 'not managed' in result.stderr, result.stderr
     result = run('0,2', 'bad executable', '1h', '/not-a-command')
     assert result.returncode == 127, result.stderr
     assert not (root / 'unexpected').exists()
-    assert available('0,2')
-    print('PASS: file and executable failures release all claimed cards')
+    until(lambda: available('0,2'))
+    print('PASS: invalid card and executable failures release all claimed cards')
 
     child = start_worker()
     try:
