@@ -3,7 +3,7 @@ use std::process::Command;
 #[test]
 fn estimate_is_required_and_must_be_a_positive_duration() {
     for (estimate, expected) in [
-        (None, "--estimate is required"),
+        (None, "--estimate <DURATION>"),
         (Some("0s"), "must be positive"),
         (Some("3x"), "must use d, h, m or s"),
         (Some("18446744073709551615d"), "too large"),

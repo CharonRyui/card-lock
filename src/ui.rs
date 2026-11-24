@@ -1,29 +1,50 @@
 use std::io::{self, IsTerminal, Write};
+use std::sync::Once;
 
+use colored::{ColoredString, Colorize};
 use unicode_width::UnicodeWidthStr;
 
 use crate::protocol::{Card, Registration, State};
 
-fn color(stream: &impl IsTerminal) -> bool {
-    stream.is_terminal()
-        && std::env::var_os("NO_COLOR").is_none()
-        && std::env::var_os("TERM").as_deref() != Some("dumb".as_ref())
+const STATE_WIDTH: usize = 9;
+const NAME_WIDTH: usize = 28;
+
+pub(crate) fn color_disabled() -> bool {
+    std::env::var_os("NO_COLOR").is_some()
+        || std::env::var_os("TERM").as_deref() == Some("dumb".as_ref())
 }
 
-fn paint(value: &str, code: u8, enabled: bool) -> String {
+fn color(stream: &impl IsTerminal) -> bool {
+    stream.is_terminal() && !color_disabled()
+}
+
+fn paint(value: &str, enabled: bool, style: impl FnOnce(&str) -> ColoredString) -> ColoredString {
     if enabled {
-        format!("\x1b[{code}m{value}\x1b[0m")
+        // `colored` detects stdout by default; our caller checks the actual
+        // output stream (stdout or stderr) before requesting styling.
+        static OVERRIDE: Once = Once::new();
+        OVERRIDE.call_once(|| colored::control::set_override(true));
+        style(value)
     } else {
-        value.to_owned()
+        value.into()
     }
 }
 
 pub(crate) fn error(message: &str) {
-    eprintln!("{} {message}", paint("npu-lock:", 31, color(&io::stderr())));
+    eprintln!(
+        "{} {message}",
+        paint("npu-lock:", color(&io::stderr()), |s| s.red().bold())
+    );
 }
 
 pub(crate) fn conflict(card: &Card) {
-    let marker = paint(&format!("NPU {}", card.id), 33, color(&io::stderr()));
+    let marker = paint(&format!("NPU {}", card.id), color(&io::stderr()), |s| {
+        if card.state == State::Blocked {
+            s.red().bold()
+        } else {
+            s.yellow().bold()
+        }
+    });
     let details = if let Some(task) = &card.task {
         format!(
             " (name={:?}, started={}, estimate={})",
@@ -36,33 +57,62 @@ pub(crate) fn conflict(card: &Card) {
     eprintln!("npu-lock: {marker}: {reason}{details}; command not started");
 }
 
+fn state_cell(state: State, enabled: bool) -> ColoredString {
+    let label = match state {
+        State::Free => "FREE",
+        State::Busy => "BUSY",
+        State::Blocked => "BLOCKED",
+    };
+    paint(
+        &format!("{label:<STATE_WIDTH$}"),
+        enabled,
+        |s| match state {
+            State::Free => s.green(),
+            State::Busy => s.yellow(),
+            State::Blocked => s.red().bold(),
+        },
+    )
+}
+
+fn name_cell(name: &str) -> String {
+    let mut width = name.width();
+    let mut cell = if width <= NAME_WIDTH {
+        name.to_owned()
+    } else {
+        // Reserve one terminal column for the ellipsis and slice only at UTF-8 boundaries.
+        let end = name
+            .char_indices()
+            .skip(1)
+            .map(|(index, _)| index)
+            .take_while(|&index| name[..index].width() < NAME_WIDTH)
+            .last()
+            .unwrap_or(0);
+        let prefix = &name[..end];
+        width = prefix.width() + 1;
+        format!("{prefix}…")
+    };
+    cell.extend(std::iter::repeat_n(' ', NAME_WIDTH - width));
+    cell
+}
+
 pub(crate) fn status(cards: &[Card]) -> io::Result<()> {
     let stdout = io::stdout();
     let enabled = color(&stdout);
     let mut out = stdout.lock();
+    let header = format!(
+        "{:<7} {:<STATE_WIDTH$} {:<NAME_WIDTH$} {:<20} {:<10} DETAILS",
+        "NPU", "STATE", "NAME", "STARTED (UTC)", "ESTIMATE"
+    );
+    writeln!(out, "{}", paint(&header, enabled, |s| s.bold()))?;
     writeln!(
         out,
-        "{:<7} {:<9} {:<28} {:<20} {:<10} DETAILS",
-        "NPU", "STATE", "NAME", "STARTED (UTC)", "ESTIMATE"
+        "{}",
+        paint(&"─".repeat(header.len()), enabled, |s| s.dimmed())
     )?;
     for row in cards {
         let task = row.task.as_ref();
-        let (label, code) = match row.state {
-            State::Free => ("FREE", 32),
-            State::Busy => ("BUSY", 33),
-            State::Blocked => ("BLOCKED", 31),
-        };
-        let name = task.map_or("-", |task| task.task.name.as_str());
-        let mut display = String::new();
-        for ch in name.chars() {
-            display.push(ch);
-            if display.width() > 27 {
-                display.pop();
-                display.push('…');
-                break;
-            }
-        }
-        let padding = " ".repeat(28usize.saturating_sub(display.width()));
+        let state = state_cell(row.state, enabled);
+        let name = name_cell(task.map_or("-", |task| task.task.name.as_str()));
         let details = task
             .map(|t| {
                 let mut label = format!("uid={} {}", t.identity.uid, t.identity.unit);
@@ -75,9 +125,8 @@ pub(crate) fn status(cards: &[Card]) -> io::Result<()> {
         let reason = row.reason.as_deref().unwrap_or("");
         writeln!(
             out,
-            "{:<7} {} {display}{padding} {:<20} {:<10} {details}{}{}",
+            "{:<7} {state} {name} {:<20} {:<10} {details}{}{}",
             row.id,
-            paint(&format!("{label:<9}"), code, enabled),
             task.map_or("-", |t| t.started.as_str()),
             task.map_or("-", |t| t.task.estimate.as_str()),
             if details.is_empty() || reason.is_empty() {
@@ -98,7 +147,9 @@ pub(crate) fn preview(tasks: &[Registration]) -> io::Result<()> {
     writeln!(
         out,
         "{}",
-        paint("The following whole tasks will be stopped:", 33, enabled)
+        paint("The following whole tasks will be stopped:", enabled, |s| s
+            .yellow()
+            .bold())
     )?;
     for task in tasks {
         let devices = task
@@ -110,9 +161,31 @@ pub(crate) fn preview(tasks: &[Registration]) -> io::Result<()> {
             .join(",");
         writeln!(
             out,
-            "  NPU {devices:<10} {:?}  (uid={}, {})",
-            task.task.name, task.identity.uid, task.identity.unit
+            "  {}  {:?}  (uid={}, {})",
+            paint(&format!("NPU {devices:<10}"), enabled, |s| s.yellow()),
+            task.task.name,
+            task.identity.uid,
+            task.identity.unit
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_cell_aligns_and_truncates_by_terminal_columns() {
+        let short = name_cell("alice/训练");
+        assert_eq!(short.trim_end(), "alice/训练");
+        assert_eq!(short.width(), NAME_WIDTH);
+
+        let exact = "训".repeat(NAME_WIDTH / 2);
+        assert_eq!(name_cell(&exact), exact);
+
+        let long = name_cell(&"训".repeat(NAME_WIDTH));
+        assert_eq!(long.trim_end(), format!("{}…", "训".repeat(13)));
+        assert_eq!(long.width(), NAME_WIDTH);
+    }
 }

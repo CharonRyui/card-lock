@@ -1,3 +1,4 @@
+mod cli;
 mod client;
 mod daemon;
 mod locks;
@@ -7,18 +8,19 @@ mod registry;
 mod systemd;
 mod ui;
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io;
 use std::os::unix::{ffi::OsStrExt, process::CommandExt};
 use std::process::{Command, ExitCode};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+
+use cli::{Action, Cli};
 
 use protocol::{MAX_CARDS, Task};
 const ERROR: u8 = 125;
 const BUSY: u8 = 75;
-const HELP: &str = "Usage: npu-lock run --devices 0,2 --name TASK --estimate 2h30m -- COMMAND [ARG ...]\n       npu-lock status\n       npu-lock purge --devices 0,2\n\nCooperative, non-queuing NPU lock. The estimate does not limit the runtime.";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Job {
@@ -29,7 +31,15 @@ struct Job {
 }
 
 fn main() -> ExitCode {
-    match entry(std::env::args_os().skip(1)) {
+    let cli = match Cli::parse_args() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let code = if error.use_stderr() { ERROR } else { 0 };
+            let _ = error.print();
+            return ExitCode::from(code);
+        }
+    };
+    match entry(cli.command) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             ui::error(&format!("{error:#}"));
@@ -38,121 +48,60 @@ fn main() -> ExitCode {
     }
 }
 
-fn entry(mut args: impl Iterator<Item = OsString>) -> Result<u8> {
-    match args.next().as_deref().and_then(OsStr::to_str) {
-        Some("--help" | "-h") => {
-            println!("{HELP}");
-            Ok(0)
-        }
-        Some("--version" | "-V") => {
-            println!("npu-lock {}", env!("CARGO_PKG_VERSION"));
-            Ok(0)
-        }
-        Some("run") => {
-            let args: Vec<_> = args.collect();
-            if args.len() == 1 && matches!(args[0].to_str(), Some("--help" | "-h")) {
-                println!("{HELP}");
-                return Ok(0);
-            }
-            let job = parse_job(args).context(HELP)?;
+fn entry(action: Action) -> Result<u8> {
+    match action {
+        Action::Run(args) => {
+            let job = args.into_job()?;
             ensure!(
                 unsafe { libc::geteuid() } != 0,
                 "run as the submitting user, not root"
             );
             systemd::run(&job)
         }
-        Some("status") => {
-            ensure!(args.next().is_none(), "usage: npu-lock status");
+        Action::Status => {
             client::status()?;
             Ok(0)
         }
-        Some("purge") => {
-            ensure!(
-                args.next().is_some_and(|arg| arg == "--devices"),
-                "usage: npu-lock purge --devices 0,2"
-            );
-            let devices = args.next().context("--devices is required")?;
-            ensure!(args.next().is_none(), "usage: npu-lock purge --devices 0,2");
-            client::purge(parse_devices(
-                devices.to_str().context("invalid device list")?,
-            )?)?;
+        Action::Purge { devices } => {
+            client::purge(devices.0)?;
             Ok(0)
         }
-        Some("daemon") => {
-            ensure!(
-                args.next().is_none(),
-                "daemon is started by npu-lock.socket"
-            );
+        Action::Daemon => {
             daemon::run()?;
             Ok(0)
         }
-        Some("__worker") => {
+        Action::Worker { spec } => {
             ensure!(
                 unsafe { libc::geteuid() } != 0,
                 "worker must run as the submitting user, not root"
             );
-            let spec = args.next().context("missing internal launch request")?;
-            ensure!(args.next().is_none(), "invalid internal launch request");
             worker(systemd::read_job(&spec)?)
         }
-        _ => bail!("{HELP}"),
     }
 }
 
-fn parse_job(args: Vec<OsString>) -> Result<Job> {
-    let mut devices = None;
-    let mut name = None;
-    let mut estimate = None;
-    let mut args = args.into_iter();
-    loop {
-        let flag = args.next().context("missing `-- COMMAND`")?;
-        if flag == "--" {
-            break;
-        }
-        let slot = match flag.to_str() {
-            Some("--devices") => &mut devices,
-            Some("--name") => &mut name,
-            Some("--estimate") => &mut estimate,
-            _ => bail!("unknown option {flag:?}"),
-        };
-        ensure!(slot.is_none(), "duplicate option {flag:?}");
-        let value = args
-            .next()
-            .with_context(|| format!("missing value for {flag:?}"))?;
-        *slot = Some(
-            value
-                .into_string()
-                .map_err(|_| anyhow!("non-UTF-8 value for {flag:?}"))?,
+impl Job {
+    fn new(task: Task, argv: Vec<OsString>) -> Result<Self> {
+        validate_task(&task)?;
+        ensure!(
+            argv.first().is_some_and(|arg| !arg.is_empty()),
+            "missing command after `--`"
         );
-    }
-    let devices = parse_devices(&devices.context("--devices is required")?)?;
-    let name = name.context("--name is required")?;
-    let estimate = estimate.context("--estimate is required")?;
-    let task = Task {
-        devices,
-        name,
-        estimate,
-    };
-    validate_task(&task)?;
-    let argv: Vec<_> = args.collect();
-    ensure!(
-        argv.first().is_some_and(|arg| !arg.is_empty()),
-        "missing command after `--`"
-    );
-    let env = std::env::vars_os()
-        .filter(|(key, _)| {
-            !matches!(
-                key.as_bytes(),
-                b"NOTIFY_SOCKET" | b"LISTEN_PID" | b"LISTEN_FDS" | b"LISTEN_FDNAMES"
-            )
+        let env = std::env::vars_os()
+            .filter(|(key, _)| {
+                !matches!(
+                    key.as_bytes(),
+                    b"NOTIFY_SOCKET" | b"LISTEN_PID" | b"LISTEN_FDS" | b"LISTEN_FDNAMES"
+                )
+            })
+            .collect();
+        Ok(Self {
+            task,
+            argv,
+            cwd: std::env::current_dir()?.into_os_string(),
+            env,
         })
-        .collect();
-    Ok(Job {
-        task,
-        argv,
-        cwd: std::env::current_dir()?.into_os_string(),
-        env,
-    })
+    }
 }
 
 fn parse_devices(cards: &str) -> Result<Vec<u32>> {

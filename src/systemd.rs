@@ -49,7 +49,7 @@ pub(crate) fn run(job: &Job) -> Result<u8> {
         }
     }
     let mut launch = Command::new("/usr/bin/systemd-run");
-    if std::env::var_os("NO_COLOR").is_some() {
+    if crate::ui::color_disabled() {
         launch.arg("--setenv=NO_COLOR=1");
     }
     let mut launcher = launch
