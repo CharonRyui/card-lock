@@ -27,7 +27,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now npu-lock.socket
 ```
 
-加入组后需重新登录，并确保该**账号的 systemd 用户管理器**也获得了新组权限。已有用户管理器可能需要在该账号没有任务时由管理员重启。用普通账号执行 `systemctl --user show -p Version --value`、`npu-lock status` 验证。注销后要保留任务时，按本机运维策略配置 user linger（注销后保留用户管理器）。
+加入组后需重新登录，并确保该**账号的 systemd 用户管理器**也获得了新组权限。已有用户管理器可能需要在该账号没有任务时由管理员重启。用普通账号执行 `systemctl --user show -p Version --value`、`npu-lock status` 验证。注销后要保留任务时，按本机运维策略配置 user linger（注销后保留用户管理器）。`deploy` 中使用 `HwHiAiUser` 组作为默认。
 
 socket 由 systemd 管理；普通用户不能启动官方 daemon。`/run/npu-lock/` 下的锁和 SQLite 由 daemon 管理，跨 daemon 重启保留，整机重启后重新建立。**运行中不要删除、替换这里的文件。**
 
