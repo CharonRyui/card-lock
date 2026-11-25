@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,13 +20,33 @@ use crate::{ERROR, Job, protocol::send_fds};
 const UNIT_ENV: &str = "NPU_LOCK_SYSTEMD_UNIT";
 static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
+fn runtime_dir() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("XDG_RUNTIME_DIR").filter(|path| !path.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
+    // SAFETY: geteuid has no arguments.
+    let uid = unsafe { libc::geteuid() };
+    let path = PathBuf::from(format!("/run/user/{uid}"));
+    let meta = fs::symlink_metadata(&path).with_context(|| {
+        format!(
+            "{} is unavailable; an active systemd user manager is required",
+            path.display()
+        )
+    })?;
+    ensure!(
+        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0,
+        "{} is not a private runtime directory for UID {uid}",
+        path.display()
+    );
+    Ok(path)
+}
+
 pub(crate) fn run(job: &Job) -> Result<u8> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .context("XDG_RUNTIME_DIR is missing; an active systemd user manager is required")?;
+    let runtime = runtime_dir()?;
     let mut spec = tempfile::Builder::new()
         .prefix("npu-lock-")
         .rand_bytes(16)
-        .tempfile_in(runtime)
+        .tempfile_in(&runtime)
         .context("creating a private launch request")?;
     serde_json::to_writer(&mut spec, job)?;
     spec.flush()?;
@@ -53,6 +74,7 @@ pub(crate) fn run(job: &Job) -> Result<u8> {
         launch.arg("--setenv=NO_COLOR=1");
     }
     let mut launcher = launch
+        .env("XDG_RUNTIME_DIR", &runtime)
         .args([
             "--user",
             "--quiet",
@@ -65,7 +87,6 @@ pub(crate) fn run(job: &Job) -> Result<u8> {
         .arg(format!("--description=npu-lock: {}", job.task.name))
         .args([
             "--property=Type=exec",
-            "--property=ExitType=cgroup",
             "--property=KillMode=control-group",
             "--property=Restart=no",
             "--property=TimeoutStopSec=15s",
@@ -81,12 +102,12 @@ pub(crate) fn run(job: &Job) -> Result<u8> {
         .arg("__worker")
         .arg(encoded)
         .spawn()
-        .context("starting systemd-run (requires systemd >= 250 and an active user manager)")?;
+        .context("starting systemd-run (requires systemd >= 249 and an active user manager)")?;
 
     loop {
         let signal = STOP_SIGNAL.load(Ordering::Relaxed);
         if signal != 0 {
-            stop(&unit);
+            stop(&unit, &runtime);
             let _ = launcher.wait();
             return Ok(128 + signal as u8);
         }
@@ -100,11 +121,12 @@ pub(crate) fn run(job: &Job) -> Result<u8> {
     }
 }
 
-fn stop(unit: &str) {
+fn stop(unit: &str, runtime: &Path) {
     // A terminal signal can arrive while systemd-run is submitting the unit.
     // Retry briefly if the manager did not have a unit to stop yet.
     for _ in 0..20 {
         if Command::new("/usr/bin/systemctl")
+            .env("XDG_RUNTIME_DIR", runtime)
             .args(["--user", "stop", unit])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -175,6 +197,7 @@ impl Service {
 
         // The barrier only acknowledges processing, not successful acceptance.
         let output = Command::new("/usr/bin/timeout")
+            .env("XDG_RUNTIME_DIR", runtime_dir()?)
             .args([
                 "--kill-after=1s",
                 "3s",

@@ -5,12 +5,12 @@ mod locks;
 mod manager;
 mod protocol;
 mod registry;
+mod runner;
 mod systemd;
 mod ui;
 
 use std::ffi::OsString;
-use std::io;
-use std::os::unix::{ffi::OsStrExt, process::CommandExt};
+use std::os::unix::ffi::OsStrExt;
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -178,16 +178,11 @@ fn worker(job: Job) -> Result<u8> {
     };
     service.store_locks(&grant.files)?;
     grant.ready()?;
-    let error = Command::new(&job.argv[0])
-        .args(&job.argv[1..])
-        .current_dir(job.cwd)
-        .env_clear()
-        .envs(job.env)
-        .exec();
-    eprintln!("npu-lock: cannot execute {:?}: {error}", job.argv[0]);
-    Ok(if error.kind() == io::ErrorKind::NotFound {
-        127
-    } else {
-        126
-    })
+    runner::run(
+        Command::new(&job.argv[0])
+            .args(&job.argv[1..])
+            .current_dir(job.cwd)
+            .env_clear()
+            .envs(job.env),
+    )
 }

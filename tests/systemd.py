@@ -32,7 +32,7 @@ def denied_purge():
 denied_purge()
 print('PASS: daemon rejects unauthenticated purge by a normal user')
 WORKER = """
-import os, pathlib, sys, time
+import os, pathlib, signal, sys, time
 root = pathlib.Path(sys.argv[1])
 if os.fork() != 0:
     while not (root / 'worker').exists():
@@ -45,6 +45,8 @@ if os.fork() != 0:
     os._exit(0)
 for fd in (0, 1, 2):
     os.close(fd)
+if len(sys.argv) > 2:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 (root / 'worker').write_text(str(os.getpid()))
 deadline = time.monotonic() + 45
 while not (root / 'finish').exists() and time.monotonic() < deadline:
@@ -94,10 +96,10 @@ with tempfile.TemporaryDirectory(prefix="npu-lock-test-") as tmp:
         path = root / name
         return int(value) if path.exists() and (value := path.read_text()) else None
 
-    def start_worker():
+    def start_worker(*args):
         for marker in ('main', 'worker', 'finish'):
             (root / marker).unlink(missing_ok=True)
-        return subprocess.Popen(argv('2', 'detached', '1s', sys.executable, '-c', WORKER, tmp),
+        return subprocess.Popen(argv('2', 'detached', '1s', sys.executable, '-c', WORKER, tmp, *args),
                                 env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL)
 
@@ -128,13 +130,12 @@ with tempfile.TemporaryDirectory(prefix="npu-lock-test-") as tmp:
         os.kill(main, signal.SIGKILL)
         until(lambda: not pathlib.Path(f'/proc/{main}').exists())
         os.kill(worker, 0)
-        busy('2')
-        child.kill()  # Kill the calling CLI as well, not the manager.
-        child.wait(timeout=5)
+        assert child.poll() is None, 'run returned while a detached worker was alive'
         busy('2')
         (root / 'finish').touch()
+        assert child.wait(timeout=10) == 137
         until(lambda: available('2'))
-        print('PASS: metadata, estimate advisory, multi-card rollback, detached worker surviving SIGKILL')
+        print('PASS: metadata, multi-card rollback, detached worker waiting and preserved task status')
     finally:
         (root / 'finish').touch()
         if child.poll() is None:
@@ -150,6 +151,44 @@ with tempfile.TemporaryDirectory(prefix="npu-lock-test-") as tmp:
         until(lambda: not pathlib.Path(f'/proc/{worker}').exists())
         until(lambda: available('2'))
         print('PASS: SIGTERM stops the managed task, including a detached worker')
+    finally:
+        (root / 'finish').touch()
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=20)
+
+    child = start_worker()
+    try:
+        main = until(lambda: read_pid('main'))
+        worker = until(lambda: read_pid('worker'))
+        child.kill()  # Kill the foreground CLI, not the systemd service.
+        child.wait(timeout=5)
+        busy('2')
+        os.kill(main, signal.SIGKILL)
+        (root / 'finish').touch()
+        until(lambda: not pathlib.Path(f'/proc/{worker}').exists())
+        until(lambda: available('2'))
+        print('PASS: foreground SIGKILL does not release the task lock')
+    finally:
+        (root / 'finish').touch()
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=20)
+
+    child = start_worker('ignore-term')
+    try:
+        main = until(lambda: read_pid('main'))
+        worker = until(lambda: read_pid('worker'))
+        # The worker ignores TERM, leaving a window to probe the allocation.
+        supervisor = int(pathlib.Path(f'/proc/{main}/stat').read_text().rsplit(')', 1)[1].split()[1])
+        os.kill(supervisor, signal.SIGKILL)
+        until(lambda: not pathlib.Path(f'/proc/{supervisor}').exists())
+        os.kill(worker, 0)
+        busy('2')
+        child.wait(timeout=25)
+        until(lambda: not pathlib.Path(f'/proc/{worker}').exists())
+        until(lambda: available('2'))
+        print('PASS: supervisor SIGKILL triggers group cleanup before reallocation')
     finally:
         (root / 'finish').touch()
         if child.poll() is None:

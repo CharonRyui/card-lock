@@ -4,7 +4,7 @@
 
 ## 部署
 
-目标机需要 Linux、systemd **250+**（需要 `ExitType=cgroup`）和可用的 systemd 用户管理器。cgroup v1 要求目标系统仍启用 legacy 层级；上游 systemd 258 已移除 cgroup v1 支持。先检查 `systemctl --version`，并在目标机验收，不要在低版本上降级为仅跟踪主进程。
+目标机需要 Linux、systemd **249+**（不依赖 `ExitType=cgroup`）和可用的 systemd 用户管理器。cgroup v1 要求目标系统仍启用 legacy 层级；上游 systemd 258 已移除 cgroup v1 支持。先检查 `systemctl --version`，并在目标机验收。
 
 ARM64 构建机需要 Rust 1.85+、Zig 和 `cargo-zigbuild`。直接从 Cargo 交叉编译，生成静态链接的 Linux ARM64 二进制：
 
@@ -27,7 +27,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now npu-lock.socket
 ```
 
-加入组后需重新登录，并确保该**账号的 systemd 用户管理器**也获得了新组权限。已有用户管理器可能需要在该账号没有任务时由管理员重启。用普通账号执行 `systemctl --user show -p Version --value`、`npu-lock status` 验证。注销后要保留任务时，按本机运维策略配置 user linger（注销后保留用户管理器）。`deploy` 中使用 `HwHiAiUser` 组作为默认。
+加入组后需重新登录，并确保该**账号的 systemd 用户管理器**也获得了新组权限。已有用户管理器可能需要在该账号没有任务时由管理员重启。用普通账号执行 `systemctl --user show -p Version --value`、`npu-lock status` 验证。如果 SSH 未启动用户管理器，或注销后需要继续跑任务，管理员可只为提交账号启用 linger（如 `sudo loginctl enable-linger xflops`）。当 SSH 未设置 `XDG_RUNTIME_DIR` 时，CLI 会尝试使用该账号的 `/run/user/<UID>`；这不能代替启动用户管理器。`deploy` 中使用 `HwHiAiUser` 组作为默认。
 
 socket 由 systemd 管理；普通用户不能启动官方 daemon。`/run/npu-lock/` 下的锁和 SQLite 由 daemon 管理，跨 daemon 重启保留，整机重启后重新建立。**运行中不要删除、替换这里的文件。**
 
@@ -41,7 +41,7 @@ sudo npu-lock purge --devices 2
 ```
 
 - **`run`**：显式选择所有卡；冲突不排队，回滚本次占卡，不跑命令（退出码 `75`）。任务名称和正的预计时长必填；时长仅展示，不会超时终止或解锁。任务以提交账号执行，保留调用的工作目录、参数和环境。工具自身错误通常返回 `125`；正常执行透传命令退出码。
-- **生命周期**：在整组进程退出前保留占卡。SSH 断开、CLI 收到 `SIGHUP` 或被 `SIGKILL` 时，`npu-lock` 不会主动停止任务；如果仍有 worker，继续占卡。对 CLI 发 `SIGTERM` 可请求停止整个任务；交互模式下 `Ctrl+C` 会由终端发给前台命令。不覆盖自己移出 cgroup 或交给另一个服务的进程。
+- **生命周期**：每次运行的内部监督进程留在任务 cgroup 中，等训练命令及其后代（包括普通 detach 的 worker）都退出。systemd 持锁；如果监督进程被强杀，systemd 清理整组，daemon 确认分组已空且锁可重新取得后才重新发卡。SSH 断开、CLI 收到 `SIGHUP` 或被 `SIGKILL` 时，`npu-lock` 不会主动停止任务；如果仍有 worker，继续占卡。对 CLI 发 `SIGTERM` 可请求停止整个任务；交互模式下 `Ctrl+C` 会由终端发给前台命令。不覆盖自己移出 cgroup 或交给另一个服务的进程。
 - **`status`**：显示每张纳管卡的 `FREE`、`BUSY` 或 `BLOCKED`，以及任务名、UTC 开始时间、预计时长，能定位时显示 UID、systemd 服务名和停发原因。重定向或设置 `NO_COLOR` 时不输出颜色。
 - **`purge`**：只接受 root 客户端，必须在终端预览并输入 `yes`（预览最多有效 60 秒）。选择多卡任务中的任一卡，会预览并请求停止整个任务。预览失效时重新查询，不按卡号去停止后来者；绝不处理未登记的进程，也不强制解锁。停止请求发出后，用 `status` 等待卡恢复。
 
@@ -55,4 +55,4 @@ cargo test --locked
 python3 tests/systemd.py /usr/local/bin/npu-lock
 ```
 
-上线前还应在目标 cgroup v1 主机验证：任务运行中用 `systemctl kill --kill-who=main --signal=SIGKILL npu-lock.service` 模拟 daemon 崩溃，确认自动重启后仍报告原占用任务；随后结束最后一个 worker，确认卡自动变为 `FREE`。用测试任务预览 `purge`，让它结束并由另一任务接手后再确认，确认旧预览不会停掉新任务；再用新的预览测试正常清退。
+集成测试覆盖主命令先退出、前台 CLI 被杀、内部监督进程被杀时的占卡与回收。上线前还应在目标 cgroup v1 主机验证：任务运行中用 `systemctl kill --kill-who=main --signal=SIGKILL npu-lock.service` 模拟 daemon 崩溃，确认自动重启后仍报告原占用任务；随后结束最后一个 worker，确认卡自动变为 `FREE`。用测试任务预览 `purge`，让它结束并由另一任务接手后再确认，确认旧预览不会停掉新任务；再用新的预览测试正常清退。

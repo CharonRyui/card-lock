@@ -116,7 +116,6 @@ impl Manager {
                 && info.get("ControlGroup") == Some(group)
                 && info.number("MainPID") == Some(peer.pid as usize)
                 && info.number("NFileDescriptorStore") == Some(0)
-                && info.get("ExitType") == Some("cgroup")
                 && info.get("KillMode") == Some("control-group")
                 && info.get("Restart") == Some("no"),
             "worker service identity or settings could not be verified"
@@ -240,7 +239,7 @@ impl Manager {
     }
 
     fn show(&self, identity: &Identity) -> Result<Show> {
-        let output = self.command(identity, "/usr/bin/systemctl").args(["--user", "--no-pager", "--no-ask-password", "show", "--all", "-p", "Id,LoadState,ActiveState,InvocationID,MainPID,ControlGroup,NFileDescriptorStore,ExitType,KillMode,Restart", &identity.unit]).output()?;
+        let output = self.command(identity, "/usr/bin/systemctl").args(["--user", "--no-pager", "--no-ask-password", "show", "--all", "-p", "Id,LoadState,ActiveState,InvocationID,MainPID,ControlGroup,NFileDescriptorStore,KillMode,Restart", &identity.unit]).output()?;
         ensure!(output.status.success(), "user systemd manager query failed");
         Ok(Show(String::from_utf8(output.stdout)?))
     }
