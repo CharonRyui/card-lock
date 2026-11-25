@@ -10,11 +10,64 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub(crate) const SOCKET: &str = "/run/npu-lock/control.sock";
 pub(crate) const MAX_CARDS: usize = 64;
+pub(crate) const VISIBLE_DEVICES: &str = "ASCEND_RT_VISIBLE_DEVICES";
 const FRAME_LIMIT: usize = 128 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Task {
     pub(crate) devices: Vec<u32>,
+    pub(crate) name: String,
+    pub(crate) estimate: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum Selection {
+    Devices(Vec<u32>),
+    Count {
+        count: usize,
+        visible: Option<Vec<u32>>,
+    },
+}
+
+impl Selection {
+    pub(crate) fn required(&self) -> usize {
+        match self {
+            Self::Devices(devices) => devices.len(),
+            Self::Count { count, .. } => *count,
+        }
+    }
+
+    pub(crate) fn permits(&self, id: u32) -> bool {
+        match self {
+            Self::Devices(devices)
+            | Self::Count {
+                visible: Some(devices),
+                ..
+            } => devices.binary_search(&id).is_ok(),
+            Self::Count { visible: None, .. } => true,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        match self {
+            Self::Devices(devices) => crate::validate_devices(devices),
+            Self::Count { count, visible } => {
+                ensure!(
+                    (1..=MAX_CARDS).contains(count),
+                    "--count must be between 1 and {MAX_CARDS}"
+                );
+                if let Some(devices) = visible {
+                    crate::validate_devices(devices)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct RunRequest {
+    pub(crate) selection: Selection,
     pub(crate) name: String,
     pub(crate) estimate: String,
 }
@@ -58,8 +111,14 @@ pub(crate) struct Card {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum Conflict {
+    Device(Card),
+    Count { requested: usize, available: usize },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Request {
-    Acquire(Task),
+    Acquire(RunRequest),
     Ready,
     Status,
     Purge(Vec<u32>),
@@ -68,9 +127,9 @@ pub(crate) enum Request {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Reply {
-    Grant(usize),
+    Grant(Vec<u32>),
     Ready,
-    Busy(Card),
+    Unavailable(Conflict),
     Status(Vec<Card>),
     Preview(Vec<Registration>),
     Stopping,

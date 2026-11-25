@@ -76,10 +76,13 @@ with tempfile.TemporaryDirectory(prefix="npu-lock-test-") as tmp:
         return subprocess.run(argv(devices, name, estimate, *cmd), env=env,
                               cwd=tmp, text=True, capture_output=True, timeout=10)
 
-    def available(card):
-        result = run(card, "probe", "1s", "/bin/true")
-        assert result.returncode in (0, 75), result.stderr
-        return result.returncode == 0
+    def available(cards):
+        # Acquiring a card here would create a new registration and race the
+        # next test case with the daemon's periodic reconciliation.
+        result = subprocess.run([BINARY, 'status'], text=True, capture_output=True,
+                                check=True, timeout=10)
+        free = set(re.findall(r'(?m)^(\d+)\s+FREE\b', result.stdout))
+        return set(cards.split(',')).issubset(free)
 
     def busy(devices):
         result = run(devices, "the contender", "2h30m", "/usr/bin/touch", "unexpected")
@@ -126,7 +129,8 @@ with tempfile.TemporaryDirectory(prefix="npu-lock-test-") as tmp:
         worker = until(lambda: read_pid('worker'))
         time.sleep(1.1)  # Exceed the recorded estimate; it must not unlock or kill.
         busy('0,2')
-        assert available('0'), 'a partial multi-card claim was not rolled back'
+        rollback = run('0', 'probe', '1s', '/bin/true')
+        assert rollback.returncode == 0, rollback.stderr
         os.kill(main, signal.SIGKILL)
         until(lambda: not pathlib.Path(f'/proc/{main}').exists())
         os.kill(worker, 0)
@@ -194,3 +198,18 @@ with tempfile.TemporaryDirectory(prefix="npu-lock-test-") as tmp:
         if child.poll() is None:
             child.terminate()
             child.wait(timeout=20)
+
+    def count_argv(count, *cmd):
+        return [BINARY, 'run', '-c', str(count), '-n', 'count-test', '-t', '1m',
+                '--', *cmd]
+
+    visible = dict(env, ASCEND_RT_VISIBLE_DEVICES='2,99')
+    result = subprocess.run(count_argv(1, '/usr/bin/printenv', 'ASCEND_RT_VISIBLE_DEVICES',
+                                      'NPU_LOCK_ALLOCATED_DEVICES'),
+                            env=visible, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0 and result.stdout.splitlines() == ['2', '2'], result
+    result = subprocess.run(count_argv(2, '/bin/true'), env=visible,
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 125 and 'exceeds' in result.stderr, result
+    until(lambda: available('0,2'))
+    print('PASS: count selects only visible managed cards and reports their host IDs')

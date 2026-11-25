@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::protocol::{self, Reply, Request, Task};
+use crate::protocol::{self, Conflict, Reply, Request, RunRequest};
 use crate::ui;
 
 fn connect() -> Result<UnixStream> {
@@ -29,6 +29,7 @@ fn reply(stream: &UnixStream) -> Result<Reply> {
 
 pub(crate) struct Grant {
     stream: UnixStream,
+    pub(crate) devices: Vec<u32>,
     pub(crate) files: Vec<File>,
 }
 
@@ -45,19 +46,31 @@ impl Grant {
     }
 }
 
-pub(crate) fn acquire(task: Task) -> Result<Option<Grant>> {
+pub(crate) enum Acquisition {
+    Granted(Grant),
+    Unavailable(Conflict),
+}
+
+pub(crate) fn acquire(request: RunRequest) -> Result<Acquisition> {
     let stream = connect()?;
-    let count = task.devices.len();
-    protocol::write(&stream, &Request::Acquire(task))?;
+    let selection = request.selection.clone();
+    protocol::write(&stream, &Request::Acquire(request))?;
     match reply(&stream)? {
-        Reply::Grant(received) if received == count => {
-            let files = protocol::receive_fds(&stream, count)?;
-            Ok(Some(Grant { stream, files }))
+        Reply::Grant(devices) => {
+            crate::validate_devices(&devices)?;
+            ensure!(
+                devices.len() == selection.required()
+                    && devices.iter().all(|&id| selection.permits(id)),
+                "daemon granted unexpected NPU IDs"
+            );
+            let files = protocol::receive_fds(&stream, devices.len())?;
+            Ok(Acquisition::Granted(Grant {
+                stream,
+                devices,
+                files,
+            }))
         }
-        Reply::Busy(card) => {
-            ui::conflict(&card);
-            Ok(None)
-        }
+        Reply::Unavailable(conflict) => Ok(Acquisition::Unavailable(conflict)),
         _ => bail!("invalid lock response"),
     }
 }

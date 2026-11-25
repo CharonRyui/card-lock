@@ -39,3 +39,43 @@ fn duplicate_card_ids_are_rejected_even_with_different_spelling() {
     assert_eq!(result.status.code(), Some(125));
     assert!(String::from_utf8_lossy(&result.stderr).contains("duplicate NPU ID"));
 }
+
+#[test]
+fn run_requires_exactly_one_device_selector() {
+    for selector in [&[][..], &["-d", "0", "-c", "1"]] {
+        let result = Command::new(env!("CARGO_BIN_EXE_npu-lock"))
+            .args(["run", "--name", "test", "--estimate", "1m"])
+            .args(selector)
+            .args(["--", "true"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(125));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("--count") && stderr.contains("--devices"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn count_and_visibility_are_validated_before_launch() {
+    for (count, visible, expected) in [
+        ("0", "3", "--count"),
+        ("1", "", "ASCEND_RT_VISIBLE_DEVICES"),
+        ("1", "3,,5", "ASCEND_RT_VISIBLE_DEVICES"),
+        ("1", "3,03", "duplicate NPU ID"),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_npu-lock"))
+            .env("ASCEND_RT_VISIBLE_DEVICES", visible)
+            .args(["run", "-c", count, "-n", "test", "-t", "1m", "--", "true"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(125));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(expected) && !stderr.contains("unexpected argument"),
+            "{stderr}"
+        );
+    }
+}

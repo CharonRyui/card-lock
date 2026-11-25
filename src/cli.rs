@@ -2,7 +2,9 @@ use std::ffi::OsString;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
-use crate::protocol::Task;
+use anyhow::Context;
+
+use crate::protocol::{MAX_CARDS, RunRequest, Selection, VISIBLE_DEVICES};
 
 #[derive(Parser)]
 #[command(version, about = "Cooperative locking for Ascend NPUs")]
@@ -24,7 +26,7 @@ impl Cli {
 
 #[derive(Subcommand)]
 pub(crate) enum Action {
-    /// Acquire all requested cards and run a command, without queuing.
+    /// Acquire NPU cards and run a command.
     #[command(
         after_help = "Example: npu-lock run -d/--devices 0,2 -n/--name alice/eval -t/--estimate 2h -- python eval.py"
     )]
@@ -44,10 +46,14 @@ pub(crate) enum Action {
 }
 
 #[derive(Args)]
+#[command(group(clap::ArgGroup::new("device-selection").required(true).args(["devices", "count"])))]
 pub(crate) struct RunArgs {
     /// Comma-separated list of host NPU IDs.
     #[arg(long, short='d',value_name = "IDS", value_parser = parse_device_list)]
-    devices: DeviceList,
+    devices: Option<DeviceList>,
+    /// Randomly select this many visible and managed cards.
+    #[arg(long, short = 'c', value_name = "N", value_parser = parse_count)]
+    count: Option<usize>,
     /// Display name, for example alice/eval.
     #[arg(
         long,
@@ -72,14 +78,38 @@ fn parse_device_list(value: &str) -> Result<DeviceList, String> {
         .map_err(|error| format!("{error:#}"))
 }
 
+fn parse_count(value: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|count| (1..=MAX_CARDS).contains(count))
+        .ok_or_else(|| format!("--count must be between 1 and {MAX_CARDS}"))
+}
+
 impl RunArgs {
     pub(crate) fn into_job(self) -> anyhow::Result<crate::Job> {
-        let task = Task {
-            devices: self.devices.0,
+        let selection = match (self.devices, self.count) {
+            (Some(devices), None) => Selection::Devices(devices.0),
+            (None, Some(count)) => {
+                let visible = std::env::var_os(VISIBLE_DEVICES)
+                    .map(|value| {
+                        let value = value
+                            .to_str()
+                            .context("expected a comma-separated list of NPU IDs")?;
+                        crate::parse_devices(value)
+                    })
+                    .transpose()
+                    .with_context(|| format!("invalid {VISIBLE_DEVICES}"))?;
+                Selection::Count { count, visible }
+            }
+            _ => anyhow::bail!("specify exactly one of --devices and --count"),
+        };
+        let request = RunRequest {
+            selection,
             name: self.name,
             estimate: self.estimate,
         };
-        crate::Job::new(task, self.argv)
+        crate::Job::new(request, self.argv)
     }
 }
 
@@ -113,6 +143,6 @@ mod tests {
             panic!("expected run")
         };
         assert_eq!(run.argv, expected);
-        assert_eq!(run.devices.0, [0, 2]);
+        assert_eq!(run.devices.unwrap().0, [0, 2]);
     }
 }

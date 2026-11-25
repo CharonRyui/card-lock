@@ -18,13 +18,13 @@ use serde::{Deserialize, Serialize};
 
 use cli::{Action, Cli};
 
-use protocol::{MAX_CARDS, Task};
+use protocol::{MAX_CARDS, RunRequest, Selection, Task, VISIBLE_DEVICES};
 const ERROR: u8 = 125;
 const BUSY: u8 = 75;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Job {
-    task: Task,
+    request: RunRequest,
     argv: Vec<OsString>,
     cwd: OsString,
     env: Vec<(OsString, OsString)>,
@@ -81,8 +81,8 @@ fn entry(action: Action) -> Result<u8> {
 }
 
 impl Job {
-    fn new(task: Task, argv: Vec<OsString>) -> Result<Self> {
-        validate_task(&task)?;
+    fn new(request: RunRequest, argv: Vec<OsString>) -> Result<Self> {
+        validate_request(&request)?;
         ensure!(
             argv.first().is_some_and(|arg| !arg.is_empty()),
             "missing command after `--`"
@@ -96,7 +96,7 @@ impl Job {
             })
             .collect();
         Ok(Self {
-            task,
+            request,
             argv,
             cwd: std::env::current_dir()?.into_os_string(),
             env,
@@ -135,14 +135,23 @@ fn validate_devices(devices: &[u32]) -> Result<()> {
 
 fn validate_task(task: &Task) -> Result<()> {
     validate_devices(&task.devices)?;
+    validate_metadata(&task.name, &task.estimate)
+}
+
+fn validate_request(request: &RunRequest) -> Result<()> {
+    request.selection.validate()?;
+    validate_metadata(&request.name, &request.estimate)
+}
+
+fn validate_metadata(name: &str, estimate: &str) -> Result<()> {
     ensure!(
-        !task.name.trim().is_empty()
-            && task.name.len() <= 128
-            && !task.name.chars().any(|ch| ch.is_control()
+        !name.trim().is_empty()
+            && name.len() <= 128
+            && !name.chars().any(|ch| ch.is_control()
                 || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
         "task name must be nonempty, at most 128 bytes and contain no terminal control characters"
     );
-    validate_estimate(&task.estimate)
+    validate_estimate(estimate)
 }
 
 fn validate_estimate(estimate: &str) -> Result<()> {
@@ -173,16 +182,32 @@ fn validate_estimate(estimate: &str) -> Result<()> {
 
 fn worker(job: Job) -> Result<u8> {
     let service = systemd::Service::from_environment()?;
-    let Some(grant) = client::acquire(job.task)? else {
-        return Ok(BUSY);
+    let mut command = Command::new(&job.argv[0]);
+    command
+        .args(&job.argv[1..])
+        .current_dir(job.cwd)
+        .env_clear()
+        .envs(job.env);
+    let assign_visible = matches!(job.request.selection, Selection::Count { .. });
+    let grant = match client::acquire(job.request)? {
+        client::Acquisition::Granted(grant) => grant,
+        client::Acquisition::Unavailable(conflict) => {
+            ui::conflict(&conflict);
+            return Ok(BUSY);
+        }
     };
+    if assign_visible {
+        let devices = grant
+            .devices
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        command
+            .env(VISIBLE_DEVICES, &devices)
+            .env("NPU_LOCK_ALLOCATED_DEVICES", &devices);
+    }
     service.store_locks(&grant.files)?;
     grant.ready()?;
-    runner::run(
-        Command::new(&job.argv[0])
-            .args(&job.argv[1..])
-            .current_dir(job.cwd)
-            .env_clear()
-            .envs(job.env),
-    )
+    runner::run(&mut command)
 }

@@ -9,6 +9,7 @@ anyhow = "1"
 base64 = "0.22"
 clap = { version = "4.6", features = ["derive"] }
 colored = "3"
+fastrand = "2"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 libc = "0.2"
 rusqlite = { version = "0.37", features = ["bundled"] }

@@ -84,7 +84,7 @@ pub(crate) fn run(job: &Job) -> Result<u8> {
             "--pty",
         ])
         .arg(format!("--unit={unit}"))
-        .arg(format!("--description=npu-lock: {}", job.task.name))
+        .arg(format!("--description=npu-lock: {}", job.request.name))
         .args([
             "--property=Type=exec",
             "--property=KillMode=control-group",
@@ -94,7 +94,7 @@ pub(crate) fn run(job: &Job) -> Result<u8> {
         ])
         .arg(format!(
             "--property=FileDescriptorStoreMax={}",
-            job.task.devices.len()
+            job.request.selection.required()
         ))
         .arg(format!("--setenv={UNIT_ENV}={unit}"))
         .arg("--")

@@ -15,9 +15,11 @@ use chrono::{DateTime, SecondsFormat, Utc};
 
 use crate::locks;
 use crate::manager::{Manager, Observation};
-use crate::protocol::{self, Card, Phase, Registration, Reply, Request, State, Task};
+use crate::protocol::{
+    self, Card, Conflict, Phase, Registration, Reply, Request, RunRequest, Selection, State, Task,
+};
 use crate::registry::Registry;
-use crate::{parse_devices, validate_devices, validate_task};
+use crate::{parse_devices, validate_devices, validate_request};
 
 const DIRECTORY: &str = "/run/npu-lock";
 const MAX_CONNECTIONS: usize = 32;
@@ -85,6 +87,60 @@ impl Book {
             );
         }
         Ok(())
+    }
+
+    fn try_cards(&self, selection: &Selection) -> Result<Result<Vec<(u32, File)>, Conflict>> {
+        let candidates = match selection {
+            Selection::Devices(devices) => {
+                self.ensure_devices(devices)?;
+                devices.clone()
+            }
+            Selection::Count { .. } => {
+                let mut candidates = self
+                    .devices
+                    .iter()
+                    .copied()
+                    .filter(|&id| selection.permits(id))
+                    .collect::<Vec<_>>();
+                ensure!(
+                    candidates.len() >= selection.required(),
+                    "--count {} exceeds the {} visible, managed NPU cards",
+                    selection.required(),
+                    candidates.len()
+                );
+                fastrand::shuffle(&mut candidates);
+                candidates
+            }
+        };
+        ensure!(
+            self.registry.is_some(),
+            "registration database unavailable; see daemon journal"
+        );
+        let mut files = Vec::new();
+        for id in candidates {
+            // A registered task may still own its cgroup even if the kernel lock is free.
+            if !self
+                .tasks
+                .iter()
+                .any(|task| task.task.devices.contains(&id))
+            {
+                if let Some(file) = locks::lock(&card_path(&self.directory, id), false)? {
+                    files.push((id, file));
+                    if files.len() == selection.required() {
+                        files.sort_unstable_by_key(|&(id, _)| id);
+                        return Ok(Ok(files));
+                    }
+                    continue;
+                }
+            }
+            if matches!(selection, Selection::Devices(_)) {
+                return Ok(Err(Conflict::Device(self.card(id))));
+            }
+        }
+        Ok(Err(Conflict::Count {
+            requested: selection.required(),
+            available: files.len(),
+        }))
     }
 
     fn card(&self, id: u32) -> Card {
@@ -198,13 +254,12 @@ impl Broker {
         }
     }
 
-    fn acquire(&self, socket: &UnixStream, peer: libc::ucred, task: Task) -> Result<()> {
-        validate_task(&task)?;
+    fn acquire(&self, socket: &UnixStream, peer: libc::ucred, request: RunRequest) -> Result<()> {
+        validate_request(&request)?;
         // No user-supplied service name or PID is accepted by this interface.
         let identity = self.manager.identify(peer)?;
         let (registration, files) = {
             let mut state = self.state.lock().unwrap();
-            state.ensure_devices(&task.devices)?;
             ensure!(
                 !state
                     .tasks
@@ -212,22 +267,18 @@ impl Broker {
                     .any(|task| task.identity.invocation == identity.invocation),
                 "this service invocation is already registered"
             );
-            let mut files = Vec::new();
-            for &id in &task.devices {
-                let row = state.card(id);
-                if row.state != State::Free {
-                    drop(files);
+            let (devices, files): (Vec<_>, Vec<_>) = match state.try_cards(&request.selection)? {
+                Ok(locked) => locked.into_iter().unzip(),
+                Err(conflict) => {
                     drop(state);
-                    return protocol::write(socket, &Reply::Busy(row));
+                    return protocol::write(socket, &Reply::Unavailable(conflict));
                 }
-                let Some(file) = locks::lock(&card_path(&state.directory, id), false)? else {
-                    let row = state.card(id);
-                    drop(files);
-                    drop(state);
-                    return protocol::write(socket, &Reply::Busy(row));
-                };
-                files.push(file);
-            }
+            };
+            let task = Task {
+                devices,
+                name: request.name,
+                estimate: request.estimate,
+            };
             let registration = Registration {
                 identity,
                 task,
@@ -239,7 +290,7 @@ impl Broker {
             state.tasks.push(registration.clone());
             (registration, files)
         };
-        protocol::write(socket, &Reply::Grant(files.len()))?;
+        protocol::write(socket, &Reply::Grant(registration.task.devices.clone()))?;
         protocol::send_fds(
             socket,
             b"L",
@@ -368,7 +419,7 @@ impl Broker {
         socket.set_write_timeout(Some(Duration::from_secs(1)))?;
         let peer = protocol::credentials(socket)?;
         match protocol::read(socket)? {
-            Request::Acquire(task) => self.acquire(socket, peer, task),
+            Request::Acquire(request) => self.acquire(socket, peer, request),
             Request::Purge(devices) => self.purge(socket, peer, devices),
             Request::Status => {
                 let state = self.state.lock().unwrap();

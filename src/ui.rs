@@ -4,7 +4,7 @@ use std::sync::Once;
 use colored::{ColoredString, Colorize};
 use unicode_width::UnicodeWidthStr;
 
-use crate::protocol::{Card, Registration, State};
+use crate::protocol::{Card, Conflict, Registration, State};
 
 const STATE_WIDTH: usize = 9;
 const NAME_WIDTH: usize = 28;
@@ -37,7 +37,19 @@ pub(crate) fn error(message: &str) {
     );
 }
 
-pub(crate) fn conflict(card: &Card) {
+pub(crate) fn conflict(conflict: &Conflict) {
+    let Conflict::Device(card) = conflict else {
+        if let Conflict::Count {
+            requested,
+            available,
+        } = conflict
+        {
+            eprintln!(
+                "npu-lock: requested {requested} NPU cards, but only {available} visible, managed cards are free; command not started"
+            );
+        }
+        return;
+    };
     let marker = paint(&format!("NPU {}", card.id), color(&io::stderr()), |s| {
         if card.state == State::Blocked {
             s.red().bold()
