@@ -1,11 +1,11 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::{SocketAddr, UnixDatagram};
+use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
-use crate::{ERROR, Job, protocol::send_fds};
+use crate::{BUSY, ERROR, Job, client, protocol};
+use protocol::send_fds;
 
 const UNIT_ENV: &str = "NPU_LOCK_SYSTEMD_UNIT";
 static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -41,12 +42,52 @@ fn runtime_dir() -> Result<PathBuf> {
     Ok(path)
 }
 
-pub(crate) fn run(job: &Job) -> Result<u8> {
+pub(crate) fn run(job: &Job, wait: bool) -> Result<u8> {
     let runtime = runtime_dir()?;
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: the handler does only a lock-free atomic store and runs for
+        // the lifetime of this process.
+        unsafe {
+            signal_hook_registry::register(signal, move || {
+                STOP_SIGNAL.store(signal, Ordering::Relaxed)
+            })?;
+        }
+    }
+    let mut announced = false;
+    loop {
+        if let Some(code) = interrupted() {
+            return Ok(code);
+        }
+        if !wait || client::available(&job.request.selection)? {
+            if let Some(code) = interrupted() {
+                return Ok(code);
+            }
+            if let Some(code) = launch(job, &runtime, wait)? {
+                return Ok(code);
+            }
+        }
+        if !announced {
+            eprintln!("npu-lock: waiting for NPU cards (Ctrl+C to cancel)");
+            announced = true;
+        }
+        let deadline = Instant::now() + Duration::from_millis(fastrand::u64(850..=1150));
+        while Instant::now() < deadline && interrupted().is_none() {
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+fn interrupted() -> Option<u8> {
+    let signal = STOP_SIGNAL.load(Ordering::Relaxed);
+    (signal != 0).then_some(128 + signal as u8)
+}
+
+// None means a daemon allocation conflict before launch, not an exit status.
+fn launch(job: &Job, runtime: &Path, wait: bool) -> Result<Option<u8>> {
     let mut spec = tempfile::Builder::new()
         .prefix("npu-lock-")
         .rand_bytes(16)
-        .tempfile_in(&runtime)
+        .tempfile_in(runtime)
         .context("creating a private launch request")?;
     serde_json::to_writer(&mut spec, job)?;
     spec.flush()?;
@@ -60,21 +101,19 @@ pub(crate) fn run(job: &Job) -> Result<u8> {
     // preserves the caller's argv, environment and cwd byte for byte.
     let encoded = URL_SAFE_NO_PAD.encode(spec.path().as_os_str().as_bytes());
 
-    for signal in [libc::SIGINT, libc::SIGTERM] {
-        // SAFETY: the handler does only a lock-free atomic store and runs for
-        // the lifetime of this process.
-        unsafe {
-            signal_hook_registry::register(signal, move || {
-                STOP_SIGNAL.store(signal, Ordering::Relaxed)
-            })?;
-        }
-    }
+    let listener = if wait {
+        let listener = UnixListener::bind_addr(&wait_address(&encoded)?)?;
+        listener.set_nonblocking(true)?;
+        Some(listener)
+    } else {
+        None
+    };
     let mut launch = Command::new("/usr/bin/systemd-run");
     if crate::ui::color_disabled() {
         launch.arg("--setenv=NO_COLOR=1");
     }
-    let mut launcher = launch
-        .env("XDG_RUNTIME_DIR", &runtime)
+    launch
+        .env("XDG_RUNTIME_DIR", runtime)
         .args([
             "--user",
             "--quiet",
@@ -100,24 +139,140 @@ pub(crate) fn run(job: &Job) -> Result<u8> {
         .arg("--")
         .arg(executable)
         .arg("__worker")
-        .arg(encoded)
+        .arg(encoded);
+    if wait {
+        launch.arg(std::process::id().to_string());
+    }
+    let mut launcher = launch
         .spawn()
         .context("starting systemd-run (requires systemd >= 249 and an active user manager)")?;
 
+    let mut channel = None;
+    let mut outcome = None;
     loop {
-        let signal = STOP_SIGNAL.load(Ordering::Relaxed);
-        if signal != 0 {
-            stop(&unit, &runtime);
+        if let Some(code) = interrupted() {
+            stop(&unit, runtime);
             let _ = launcher.wait();
-            return Ok(128 + signal as u8);
+            return Ok(Some(code));
+        }
+        if let Some(listener) = listener.as_ref().filter(|_| outcome.is_none()) {
+            match read_outcome(listener, &mut channel) {
+                Ok(result) => outcome = result,
+                Err(error) => {
+                    stop(&unit, runtime);
+                    let _ = launcher.wait();
+                    return Err(error);
+                }
+            }
         }
         if let Some(status) = launcher.try_wait()? {
-            return Ok(status
+            let code = status
                 .code()
                 .and_then(|code| u8::try_from(code).ok())
-                .unwrap_or(ERROR));
+                .unwrap_or(ERROR);
+            return Ok(if outcome == Some(WaitOutcome::Contended) && code == BUSY {
+                None
+            } else {
+                Some(code)
+            });
         }
         thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum WaitOutcome {
+    Contended = b'B',
+    Launch = b'L',
+}
+
+fn wait_address(encoded: &str) -> Result<SocketAddr> {
+    // The abstract socket disappears on close, even if the CLI is killed.
+    let decoded = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .context("decoding wait address")?;
+    let spec = Path::new(OsStr::from_bytes(&decoded));
+    let name = spec.file_name().context("missing wait address")?;
+    Ok(SocketAddr::from_abstract_name(name.as_bytes())?)
+}
+
+fn read_outcome(
+    listener: &UnixListener,
+    channel: &mut Option<UnixStream>,
+) -> Result<Option<WaitOutcome>> {
+    if channel.is_none() {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                // SAFETY: geteuid takes no arguments.
+                if protocol::credentials(&stream)?.uid != unsafe { libc::geteuid() } {
+                    return Ok(None);
+                }
+                stream.set_nonblocking(true)?;
+                *channel = Some(stream);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut stream = channel.as_ref().unwrap();
+    let mut byte = [0];
+    let outcome = match stream.read(&mut byte) {
+        Ok(0) => {
+            *channel = None;
+            return Ok(None);
+        }
+        Ok(_) if byte[0] == WaitOutcome::Contended as u8 => WaitOutcome::Contended,
+        Ok(_) if byte[0] == WaitOutcome::Launch as u8 => WaitOutcome::Launch,
+        Ok(_) => anyhow::bail!("invalid worker wait outcome"),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    // The command cannot start until the still-interested foreground CLI acks.
+    if interrupted().is_some() {
+        return Ok(None);
+    }
+    stream.write_all(b"+")?;
+    *channel = None;
+    Ok(Some(outcome))
+}
+
+pub(crate) struct Waiter(UnixStream);
+
+impl Waiter {
+    pub(crate) fn connect(spec: &OsStr, pid: Option<u32>) -> Result<Option<Self>> {
+        let Some(pid) = pid else { return Ok(None) };
+        let address = wait_address(spec.to_str().context("invalid wait address")?)?;
+        let stream = UnixStream::connect_addr(&address).context("waiting client disconnected")?;
+        let peer = protocol::credentials(&stream)?;
+        // SAFETY: geteuid takes no arguments.
+        ensure!(
+            peer.pid as u32 == pid && peer.uid == unsafe { libc::geteuid() },
+            "unexpected waiting client"
+        );
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        Ok(Some(Self(stream)))
+    }
+
+    fn report(mut self, outcome: WaitOutcome) -> Result<()> {
+        self.0
+            .write_all(&[outcome as u8])
+            .context("waiting client disconnected")?;
+        let mut ack = [0];
+        self.0
+            .read_exact(&mut ack)
+            .context("waiting client disconnected")?;
+        ensure!(&ack == b"+", "invalid acknowledgement from waiting client");
+        Ok(())
+    }
+
+    pub(crate) fn unavailable(self) -> Result<()> {
+        self.report(WaitOutcome::Contended)
+    }
+
+    pub(crate) fn allow_launch(self) -> Result<()> {
+        self.report(WaitOutcome::Launch)
     }
 }
 

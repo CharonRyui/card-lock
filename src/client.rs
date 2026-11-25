@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::protocol::{self, Conflict, Reply, Request, RunRequest};
+use crate::protocol::{self, Conflict, Reply, Request, RunRequest, Selection};
 use crate::ui;
 
 fn connect() -> Result<UnixStream> {
@@ -72,6 +72,16 @@ pub(crate) fn acquire(request: RunRequest) -> Result<Acquisition> {
         }
         Reply::Unavailable(conflict) => Ok(Acquisition::Unavailable(conflict)),
         _ => bail!("invalid lock response"),
+    }
+}
+
+pub(crate) fn available(selection: &Selection) -> Result<bool> {
+    let stream = connect()?;
+    protocol::write(&stream, &Request::Check(selection.clone()))?;
+    match reply(&stream)? {
+        Reply::Available => Ok(true),
+        Reply::Unavailable(_) => Ok(false),
+        _ => bail!("invalid availability response"),
     }
 }
 

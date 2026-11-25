@@ -51,12 +51,13 @@ fn main() -> ExitCode {
 fn entry(action: Action) -> Result<u8> {
     match action {
         Action::Run(args) => {
+            let wait = args.wait;
             let job = args.into_job()?;
             ensure!(
                 unsafe { libc::geteuid() } != 0,
                 "run as the submitting user, not root"
             );
-            systemd::run(&job)
+            systemd::run(&job, wait)
         }
         Action::Status => {
             client::status()?;
@@ -70,12 +71,15 @@ fn entry(action: Action) -> Result<u8> {
             daemon::run()?;
             Ok(0)
         }
-        Action::Worker { spec } => {
+        Action::Worker { spec, wait_pid } => {
             ensure!(
                 unsafe { libc::geteuid() } != 0,
                 "worker must run as the submitting user, not root"
             );
-            worker(systemd::read_job(&spec)?)
+            worker(
+                systemd::read_job(&spec)?,
+                systemd::Waiter::connect(&spec, wait_pid)?,
+            )
         }
     }
 }
@@ -180,7 +184,7 @@ fn validate_estimate(estimate: &str) -> Result<()> {
     Ok(())
 }
 
-fn worker(job: Job) -> Result<u8> {
+fn worker(job: Job, waiter: Option<systemd::Waiter>) -> Result<u8> {
     let service = systemd::Service::from_environment()?;
     let mut command = Command::new(&job.argv[0]);
     command
@@ -192,7 +196,11 @@ fn worker(job: Job) -> Result<u8> {
     let grant = match client::acquire(job.request)? {
         client::Acquisition::Granted(grant) => grant,
         client::Acquisition::Unavailable(conflict) => {
-            ui::conflict(&conflict);
+            if let Some(waiter) = waiter {
+                waiter.unavailable()?;
+            } else {
+                ui::conflict(&conflict);
+            }
             return Ok(BUSY);
         }
     };
@@ -209,5 +217,8 @@ fn worker(job: Job) -> Result<u8> {
     }
     service.store_locks(&grant.files)?;
     grant.ready()?;
+    if let Some(waiter) = waiter {
+        waiter.allow_launch()?;
+    }
     runner::run(&mut command)
 }

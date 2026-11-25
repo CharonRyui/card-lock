@@ -59,7 +59,7 @@ fn run_requires_exactly_one_device_selector() {
 }
 
 #[test]
-fn count_and_visibility_are_validated_before_launch() {
+fn count_and_visibility_are_validated_before_waiting() {
     for (count, visible, expected) in [
         ("0", "3", "--count"),
         ("1", "", "ASCEND_RT_VISIBLE_DEVICES"),
@@ -68,7 +68,9 @@ fn count_and_visibility_are_validated_before_launch() {
     ] {
         let result = Command::new(env!("CARGO_BIN_EXE_npu-lock"))
             .env("ASCEND_RT_VISIBLE_DEVICES", visible)
-            .args(["run", "-c", count, "-n", "test", "-t", "1m", "--", "true"])
+            .args([
+                "run", "-c", count, "--wait", "-n", "test", "-t", "1m", "--", "true",
+            ])
             .output()
             .unwrap();
         assert_eq!(result.status.code(), Some(125));

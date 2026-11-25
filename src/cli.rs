@@ -42,7 +42,10 @@ pub(crate) enum Action {
     #[command(hide = true)]
     Daemon,
     #[command(name = "__worker", hide = true)]
-    Worker { spec: OsString },
+    Worker {
+        spec: OsString,
+        wait_pid: Option<u32>,
+    },
 }
 
 #[derive(Args)]
@@ -54,6 +57,9 @@ pub(crate) struct RunArgs {
     /// Randomly select this many visible and managed cards.
     #[arg(long, short = 'c', value_name = "N", value_parser = parse_count)]
     count: Option<usize>,
+    /// Wait until all requested cards can be acquired.
+    #[arg(long)]
+    pub(crate) wait: bool,
     /// Display name, for example alice/eval.
     #[arg(
         long,

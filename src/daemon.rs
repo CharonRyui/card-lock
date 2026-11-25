@@ -420,6 +420,14 @@ impl Broker {
         let peer = protocol::credentials(socket)?;
         match protocol::read(socket)? {
             Request::Acquire(request) => self.acquire(socket, peer, request),
+            Request::Check(selection) => {
+                selection.validate()?;
+                let reply = match self.state.lock().unwrap().try_cards(&selection)? {
+                    Ok(_) => Reply::Available,
+                    Err(conflict) => Reply::Unavailable(conflict),
+                };
+                protocol::write(socket, &reply)
+            }
             Request::Purge(devices) => self.purge(socket, peer, devices),
             Request::Status => {
                 let state = self.state.lock().unwrap();

@@ -4,6 +4,7 @@ import datetime
 import os
 import pathlib
 import re
+import selectors
 import signal
 import json
 import socket
@@ -199,17 +200,62 @@ with tempfile.TemporaryDirectory(prefix="npu-lock-test-") as tmp:
             child.terminate()
             child.wait(timeout=20)
 
-    def count_argv(count, *cmd):
+    def count_argv(count, *cmd, wait=False):
         return [BINARY, 'run', '-c', str(count), '-n', 'count-test', '-t', '1m',
-                '--', *cmd]
+                *(['--wait'] if wait else []), '--', *cmd]
 
     visible = dict(env, ASCEND_RT_VISIBLE_DEVICES='2,99')
     result = subprocess.run(count_argv(1, '/usr/bin/printenv', 'ASCEND_RT_VISIBLE_DEVICES',
                                       'NPU_LOCK_ALLOCATED_DEVICES'),
                             env=visible, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0 and result.stdout.splitlines() == ['2', '2'], result
-    result = subprocess.run(count_argv(2, '/bin/true'), env=visible,
+    result = subprocess.run(count_argv(2, '/bin/true', wait=True), env=visible,
                             capture_output=True, text=True, timeout=10)
     assert result.returncode == 125 and 'exceeds' in result.stderr, result
     until(lambda: available('0,2'))
     print('PASS: count selects only visible managed cards and reports their host IDs')
+
+    child = start_worker()
+    waiter = canceled = None
+    try:
+        main = until(lambda: read_pid('main'))
+        visible = dict(env, ASCEND_RT_VISIBLE_DEVICES='0,2')
+        result = subprocess.run(count_argv(2, '/bin/true'), env=visible,
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode == 75 and 'only 1' in result.stderr, result
+        assert available('0'), 'count did not roll back its partial claim'
+
+        waiter = subprocess.Popen(count_argv(2, '/bin/sh', '-c',
+            'echo "$ASCEND_RT_VISIBLE_DEVICES $NPU_LOCK_ALLOCATED_DEVICES" >> waited; exit 75',
+            wait=True), env=visible, cwd=tmp, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        canceled_argv = argv('2', 'cancel-test', '1m', '/usr/bin/touch', 'canceled')
+        canceled_argv.insert(2, '--wait')
+        canceled = subprocess.Popen(canceled_argv, env=env, cwd=tmp, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        notice = 'waiting for NPU cards'
+        for pending in (waiter, canceled):
+            with selectors.DefaultSelector() as selector:
+                selector.register(pending.stderr, selectors.EVENT_READ)
+                assert selector.select(timeout=5), 'waiter did not report waiting'
+                assert notice in pending.stderr.readline()
+            assert pending.poll() is None
+        assert available('0'), 'waiting reserved a free card'
+        assert not (root / 'waited').exists()
+        canceled.send_signal(signal.SIGINT)
+        assert canceled.wait(timeout=5) == 130
+
+        os.kill(main, signal.SIGKILL)
+        (root / 'finish').touch()
+        assert child.wait(timeout=10) == 137
+        assert waiter.wait(timeout=12) == 75, 'command exit 75 was mistaken for contention'
+        assert (root / 'waited').read_text().splitlines() == ['0,2 0,2']
+        assert not (root / 'canceled').exists()
+        until(lambda: available('0,2'))
+        print('PASS: wait blocks without reserving cards, handles Ctrl+C, and runs once on release')
+    finally:
+        (root / 'finish').touch()
+        for pending in (child, waiter, canceled):
+            if pending is not None and pending.poll() is None:
+                pending.terminate()
+                pending.wait(timeout=20)

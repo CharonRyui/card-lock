@@ -119,6 +119,7 @@ pub(crate) enum Conflict {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Request {
     Acquire(RunRequest),
+    Check(Selection),
     Ready,
     Status,
     Purge(Vec<u32>),
@@ -129,6 +130,7 @@ pub(crate) enum Request {
 pub(crate) enum Reply {
     Grant(Vec<u32>),
     Ready,
+    Available,
     Unavailable(Conflict),
     Status(Vec<Card>),
     Preview(Vec<Registration>),
