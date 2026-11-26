@@ -212,6 +212,84 @@ pub(crate) fn credentials(stream: &UnixStream) -> io::Result<libc::ucred> {
     }
 }
 
+// The kernel associates this handle with the original socket connector,
+// even if a copy of the client socket has since been passed elsewhere.
+pub(crate) struct PeerProcess {
+    peer: libc::ucred,
+    pidfd: File,
+}
+
+impl PeerProcess {
+    pub(crate) fn open(stream: &UnixStream, peer: libc::ucred) -> io::Result<Option<Self>> {
+        let mut fd: RawFd = -1;
+        let mut len = size_of::<RawFd>() as libc::socklen_t;
+        // SAFETY: getsockopt writes a descriptor and length into these buffers.
+        if unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERPIDFD,
+                (&mut fd as *mut RawFd).cast(),
+                &mut len,
+            )
+        } != 0
+        {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(libc::ENOPROTOOPT) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        // SAFETY: successful SO_PEERPIDFD returns a new, owned CLOEXEC descriptor.
+        let pidfd = unsafe { File::from_raw_fd(fd) };
+        Ok(Some(Self { peer, pidfd }))
+    }
+
+    pub(crate) fn pid(&self) -> libc::pid_t {
+        self.peer.pid
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        let status = self.read("status")?;
+        let uids = status.lines().find_map(|line| line.strip_prefix("Uid:"));
+        let uid = self.peer.uid.to_string();
+        ensure!(
+            uids.is_some_and(|uids| uids.split_whitespace().eq([uid.as_str(); 4])),
+            "supervisor no longer belongs to the submitting user"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn read(&self, entry: &str) -> Result<String> {
+        self.ensure_alive()?;
+        let value = std::fs::read_to_string(format!("/proc/{}/{entry}", self.pid()))?;
+        self.ensure_alive()?;
+        Ok(value)
+    }
+
+    fn ensure_alive(&self) -> Result<()> {
+        let mut poll = libc::pollfd {
+            fd: self.pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: poll points to one initialized pollfd, and never blocks.
+            match unsafe { libc::poll(&mut poll, 1, 0) } {
+                0 => return Ok(()),
+                n if n > 0 => anyhow::bail!("task supervisor exited"),
+                _ => {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error.into());
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn ancillary(count: usize) -> (Vec<usize>, usize) {
     // SAFETY: CMSG_SPACE computes metadata size for the bounded fd count.
     let capacity = unsafe { libc::CMSG_SPACE((count * size_of::<RawFd>()) as _) } as usize;

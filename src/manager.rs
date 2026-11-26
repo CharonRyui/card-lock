@@ -25,8 +25,25 @@ pub(crate) enum Observation {
 
 pub(crate) struct Scope {
     pub(crate) identity: Identity,
-    pub(crate) attachment: fs::File,
-    _anchor: Anchor,
+    member: ScopeMember,
+}
+
+impl Scope {
+    pub(crate) fn attachment(&self) -> Option<&fs::File> {
+        match &self.member {
+            ScopeMember::Joined(_) => None,
+            ScopeMember::Pending { attachment, .. } => Some(attachment),
+        }
+    }
+}
+
+enum ScopeMember {
+    Joined(protocol::PeerProcess),
+    Pending {
+        pid: libc::pid_t,
+        attachment: fs::File,
+        _anchor: Anchor,
+    },
 }
 
 struct Anchor(Child);
@@ -83,7 +100,12 @@ impl Manager {
         }
     }
 
-    pub(crate) fn prepare(&self, peer: libc::ucred, name: &str) -> Result<Scope> {
+    pub(crate) fn prepare(
+        &self,
+        peer: libc::ucred,
+        socket: &UnixStream,
+        name: &str,
+    ) -> Result<Scope> {
         ensure!(
             peer.uid != 0 && peer.pid > 0,
             "tasks must be submitted by a non-root user"
@@ -95,9 +117,23 @@ impl Manager {
             invocation: String::new(),
             group: String::new(),
         };
-        // systemd-run registers its own process as the temporary scope anchor.
-        // The real supervisor attaches itself, without passing a client PID
-        // to a process-migration interface.
+        let supervisor = if self.legacy {
+            None
+        } else {
+            protocol::PeerProcess::open(socket, peer).context("obtaining task supervisor handle")?
+        };
+        if let Some(supervisor) = supervisor {
+            self.start_scope(&identity, &supervisor)?;
+            self.await_scope(&mut identity, || {
+                self.read_group(&supervisor.read("cgroup")?)
+            })?;
+            return Ok(Scope {
+                identity,
+                member: ScopeMember::Joined(supervisor),
+            });
+        }
+
+        // On v1 or kernels without SO_PEERPIDFD, keep the self-attach path.
         let anchor = Anchor(
             self.user_command(&identity, Command::new("/usr/bin/systemd-run"))
                 .args([
@@ -113,10 +149,63 @@ impl Manager {
                 .context("starting a temporary task scope")?,
         );
 
-        let expected_parent = format!("user@{}.service", peer.uid);
+        self.await_scope(&mut identity, || self.process_group(anchor.0.id() as i32))?;
+        let attachment = self.attachment(&identity)?;
+        Ok(Scope {
+            identity,
+            member: ScopeMember::Pending {
+                pid: peer.pid,
+                attachment,
+                _anchor: anchor,
+            },
+        })
+    }
+
+    fn start_scope(&self, identity: &Identity, supervisor: &protocol::PeerProcess) -> Result<()> {
+        // PIDs is the portable systemd interface, not a pidfd operation.
+        // Call only the submitter's user manager. If it asks PID 1 for help,
+        // systemd checks ownership; do not perform a privileged PID write here.
+        supervisor.verify()?;
+        let output = self
+            .command(identity, "/usr/bin/busctl")
+            .args([
+                "--user",
+                "call",
+                "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager",
+                "StartTransientUnit",
+                "ssa(sv)a(sa(sv))",
+                &identity.unit,
+                "fail",
+                "2",
+                "PIDs",
+                "au",
+                "1",
+                &supervisor.pid().to_string(),
+                "TimeoutStopUSec",
+                "t",
+                "15000000",
+                "0",
+            ])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "systemd could not start the task scope: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(())
+    }
+
+    fn await_scope(
+        &self,
+        identity: &mut Identity,
+        member_group: impl Fn() -> Result<String>,
+    ) -> Result<()> {
+        let expected_parent = format!("user@{}.service", identity.uid);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
-            let info = self.show(&identity)?;
+            let info = self.show(identity)?;
             if info.get("ActiveState") == Some("active") {
                 let group = info.get("ControlGroup").context("missing task cgroup")?;
                 ensure!(
@@ -124,7 +213,7 @@ impl Manager {
                         && info.get("KillMode") == Some("control-group")
                         && group.rsplit('/').next() == Some(&identity.unit)
                         && group.split('/').any(|part| part == expected_parent)
-                        && self.process_group(anchor.0.id() as i32)? == group,
+                        && member_group()? == group,
                     "task scope identity could not be verified"
                 );
                 identity.group = group.into();
@@ -133,12 +222,7 @@ impl Manager {
                     .context("missing scope invocation")?;
                 ensure!(valid_invocation(invocation), "invalid scope invocation");
                 identity.invocation = invocation.to_ascii_lowercase();
-                let attachment = self.attachment(&identity)?;
-                return Ok(Scope {
-                    identity,
-                    attachment,
-                    _anchor: anchor,
-                });
+                return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
@@ -170,17 +254,31 @@ impl Manager {
         Ok(result?.pop().unwrap())
     }
 
-    pub(crate) fn verify_member(&self, identity: &Identity, peer: libc::ucred) -> Result<()> {
+    pub(crate) fn verify_member(&self, scope: &Scope) -> Result<()> {
+        let identity = &scope.identity;
         ensure!(
-            self.observe(identity) == Observation::Matching { stopping: false }
-                && self.process_group(peer.pid)? == identity.group,
+            self.observe(identity) == Observation::Matching { stopping: false },
+            "task scope changed before launch"
+        );
+        let group = match &scope.member {
+            ScopeMember::Joined(supervisor) => {
+                supervisor.verify()?;
+                self.read_group(&supervisor.read("cgroup")?)?
+            }
+            ScopeMember::Pending { pid, .. } => self.process_group(*pid)?,
+        };
+        ensure!(
+            group == identity.group,
             "supervisor did not join the task scope"
         );
         Ok(())
     }
 
     fn process_group(&self, pid: i32) -> Result<String> {
-        let groups = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+        self.read_group(&fs::read_to_string(format!("/proc/{pid}/cgroup"))?)
+    }
+
+    fn read_group(&self, groups: &str) -> Result<String> {
         groups
             .lines()
             .filter_map(|line| line.split_once(':'))

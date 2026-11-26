@@ -89,7 +89,7 @@ card-lock run -c 2 --wait -n alice/train -t 4h -- python train.py
 
 不需要命名实例、预建 cgroup、挂载 `/run/user/<UID>`，也不要求二进制在容器内外同路径。宿主机需要为提交账号运行 systemd 用户管理器；容器进程必须能访问控制 socket。rootless 容器里宿主机 UID 0 可能显示为溢出 UID，此时客户端信任**单独只读挂载的官方 socket**，请不要替换成其他来源。重启 `card-lock.socket` 或替换二进制可能使旧容器的文件挂载指向旧 inode；升级后请重新挂载或重启容器。
 
-cgroup v2 上，该账号必须有权写入来源 cgroup 与任务 scope 的共同祖先的 `cgroup.procs`。如果容器从系统级 `session-*.scope` 启动，而任务 scope 在 `user@<UID>.service` 下，内核可能拒绝入组（`joining task cgroup: Permission denied`），训练不会启动。遇到这个布局时，从宿主机的 systemd 用户管理器子树启动常驻容器：把原启动命令 `apptainer run …` 改为 `systemd-run --user --scope -- apptainer run …`，原有参数和挂载不变，并在目标机验收。若已有容器位于该子树之外，这个办法需要重新启动容器。管理员继续在宿主机运行 `purge`。
+cgroup v2 上，若内核支持 `SO_PEERPIDFD`（上游 Linux 6.5 起），daemon 会请宿主机的 systemd 用户管理器把监督进程加入任务 scope。宿主机的 systemd 允许这次迁移时，容器按原方式启动即可，不用套 `systemd-run`。前台 CLI 和容器本身不搬组；任务进程及后代使用任务 scope 的资源约束，不保证继承来源组的限制。若内核没有这个接口，则沿用自行入组。如果宿主机不允许跨组迁移，可从宿主机用 `systemd-run --user --scope -- apptainer run …` 启动容器，让来源和任务 scope 都位于用户管理器的子树内。
 
 ## 恢复与验收
 

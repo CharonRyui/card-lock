@@ -109,13 +109,16 @@ with tempfile.TemporaryDirectory(prefix="card-lock-test-") as tmp:
                                 stderr=subprocess.DEVNULL)
 
     result = run('0,2', 'normal', '2h30m', '/bin/sh', '-c',
-                 'printf "%s\\n" "$PWD" "$TEST_LITERAL" "$1"; exit 23', 'job', '${HOME}')
+                 'printf "%s\\n" "$PWD" "$TEST_LITERAL" "$1"; cat /proc/self/cgroup; exit 23',
+                 'job', '${HOME}')
     assert result.returncode == 23, result.stderr
-    assert result.stdout.splitlines() == [tmp, 'literal $HOME', '${HOME}'], result.stdout
+    values = result.stdout.splitlines()
+    assert values[:3] == [tmp, 'literal $HOME', '${HOME}'], result.stdout
+    assert any(re.search(r'/card-lock-[A-Za-z0-9]+\.scope$', line) for line in values[3:]), values
     until(lambda: available('0,2'))
     status = subprocess.run([BINARY, 'status'], capture_output=True, text=True, check=True, timeout=10)
     assert 'STARTED (UTC)' in status.stdout and '\x1b' not in status.stdout
-    print('PASS: multi-card run, caller environment/cwd/arguments, exit code, normal release')
+    print('PASS: multi-card run in task scope, caller environment/cwd/arguments, exit code, release')
 
     result = run('0,99', 'missing card', '1h', '/usr/bin/touch', 'unexpected')
     assert result.returncode == 125 and 'not managed' in result.stderr, result.stderr

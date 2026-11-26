@@ -77,22 +77,22 @@ pub(crate) enum Acquisition {
 pub(crate) fn acquire(request: &RunRequest) -> Result<Acquisition> {
     let stream = connect()?;
     protocol::write(&stream, &Request::Start(request.clone()))?;
-    match reply(&stream)? {
-        Reply::Attach => {}
-        Reply::Unavailable(conflict) => return Ok(Acquisition::Unavailable(conflict)),
-        _ => bail!("invalid task scope response; check daemon and client versions"),
+    let mut response = reply(&stream)?;
+    if matches!(response, Reply::Attach) {
+        let mut files = protocol::receive_fds(&stream, 1)?;
+        // Zero means the writer itself, irrespective of PID namespace.
+        files
+            .pop()
+            .unwrap()
+            .write_all(b"0\n")
+            .context("joining task cgroup")?;
+        protocol::write(&stream, &Request::Attached)?;
+        response = reply(&stream)?;
     }
-    let mut files = protocol::receive_fds(&stream, 1)?;
-    // Zero means the writer itself, in either PID namespace. The daemon
-    // never passes a client PID to a process-migration interface.
-    files
-        .pop()
-        .unwrap()
-        .write_all(b"0\n")
-        .context("joining task cgroup")?;
-    protocol::write(&stream, &Request::Attached)?;
-    let Reply::Granted { devices, task_id } = reply(&stream)? else {
-        bail!("invalid task launch permit")
+    let (devices, task_id) = match response {
+        Reply::Granted { devices, task_id } => (devices, task_id),
+        Reply::Unavailable(conflict) => return Ok(Acquisition::Unavailable(conflict)),
+        _ => bail!("invalid task launch permit; check daemon and client versions"),
     };
     crate::validate_devices(&devices)?;
     ensure!(

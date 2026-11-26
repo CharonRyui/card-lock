@@ -270,7 +270,7 @@ impl Broker {
             return protocol::write(socket, &Reply::Unavailable(conflict));
         }
         let name: String = (0..24).map(|_| fastrand::alphanumeric()).collect();
-        let scope = self.manager.prepare(peer, &name)?;
+        let scope = self.manager.prepare(peer, socket, &name)?;
         let registration = {
             let mut state = self.state.lock().unwrap();
             let (devices, files): (Vec<_>, Vec<_>) = match state.try_cards(&request.selection)? {
@@ -298,13 +298,15 @@ impl Broker {
             state.tasks.push(registration.clone());
             registration
         };
-        protocol::write(socket, &Reply::Attach)?;
-        protocol::send_fds(socket, b"L", &[scope.attachment.as_raw_fd()])?;
-        ensure!(
-            matches!(protocol::read(socket)?, Request::Attached),
-            "expected task scope attachment"
-        );
-        self.manager.verify_member(&registration.identity, peer)?;
+        if let Some(attachment) = scope.attachment() {
+            protocol::write(socket, &Reply::Attach)?;
+            protocol::send_fds(socket, b"L", &[attachment.as_raw_fd()])?;
+            ensure!(
+                matches!(protocol::read(socket)?, Request::Attached),
+                "expected task scope attachment"
+            );
+        }
+        self.manager.verify_member(&scope)?;
         let mut state = self.state.lock().unwrap();
         let index = state
             .tasks
