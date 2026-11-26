@@ -18,26 +18,33 @@ pub(crate) fn run(job: &Job, wait: bool) -> Result<u8> {
         // SAFETY: the handler performs only a lock-free atomic store.
         unsafe { signal_hook_registry::register(signal, move || SIGNAL.store(signal, Relaxed))? };
     }
-    if wait {
-        let mut announced = false;
-        loop {
+    let mut announced = false;
+    let mut last_warning: Option<std::time::Instant> = None;
+    loop {
+        if let Some(code) = interrupted() {
+            return Ok(code);
+        }
+        if !wait || client::available(&job.request.selection)? {
             if let Some(code) = interrupted() {
                 return Ok(code);
             }
-            if client::available(&job.request.selection)? {
-                break;
+            let (code, contended) = attempt(job, wait)?;
+            if !wait || !contended {
+                return Ok(code);
             }
-            if !announced {
-                eprintln!("npu-lock: waiting for NPU cards (Ctrl+C to cancel)");
-                announced = true;
+            if last_warning.is_none_or(|last| last.elapsed() >= Duration::from_secs(5)) {
+                eprintln!(
+                    "npu-lock: warning: cards became unavailable before launch; continuing to wait"
+                );
+                last_warning = Some(std::time::Instant::now());
             }
-            thread::sleep(Duration::from_millis(250));
         }
+        if !announced {
+            eprintln!("npu-lock: waiting for NPU cards (Ctrl+C to cancel)");
+            announced = true;
+        }
+        thread::sleep(Duration::from_millis(fastrand::u64(850..=1150)));
     }
-    if let Some(code) = interrupted() {
-        return Ok(code);
-    }
-    attempt(job).map(|(code, _)| code)
 }
 
 fn interrupted() -> Option<u8> {
@@ -45,7 +52,7 @@ fn interrupted() -> Option<u8> {
     (signal != 0).then_some(128 + signal as u8)
 }
 
-fn attempt(job: &Job) -> Result<(u8, bool)> {
+fn attempt(job: &Job, wait: bool) -> Result<(u8, bool)> {
     let (mut parent, mut child) = UnixStream::pair()?;
     // SAFETY: the CLI is single-threaded at this point. The daemon never
     // follows this path. The child exits without running inherited destructors.
@@ -57,7 +64,7 @@ fn attempt(job: &Job) -> Result<(u8, bool)> {
     );
     if pid == 0 {
         drop(parent);
-        let code = supervise(job, &mut child).unwrap_or_else(|error| {
+        let code = supervise(job, &mut child, wait).unwrap_or_else(|error| {
             ui::error(&format!("{error:#}"));
             ERROR
         });
@@ -128,10 +135,12 @@ fn attempt(job: &Job) -> Result<(u8, bool)> {
     Ok((code, contended && code == BUSY))
 }
 
-fn supervise(job: &Job, parent: &mut UnixStream) -> Result<u8> {
+fn supervise(job: &Job, parent: &mut UnixStream, wait: bool) -> Result<u8> {
     let (devices, task_id) = match client::acquire(&job.request)? {
         Acquisition::Unavailable(conflict) => {
-            ui::conflict(&conflict);
+            if !wait {
+                ui::conflict(&conflict);
+            }
             parent.write_all(b"B")?;
             return Ok(BUSY);
         }
