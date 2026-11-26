@@ -184,16 +184,17 @@ with tempfile.TemporaryDirectory(prefix="npu-lock-test-") as tmp:
     try:
         main = until(lambda: read_pid('main'))
         worker = until(lambda: read_pid('worker'))
-        # The worker ignores TERM, leaving a window to probe the allocation.
         supervisor = int(pathlib.Path(f'/proc/{main}/stat').read_text().rsplit(')', 1)[1].split()[1])
         os.kill(supervisor, signal.SIGKILL)
         until(lambda: not pathlib.Path(f'/proc/{supervisor}').exists())
         os.kill(worker, 0)
         busy('2')
-        child.wait(timeout=25)
-        until(lambda: not pathlib.Path(f'/proc/{worker}').exists())
+        assert child.wait(timeout=5) == 137
+        assert not available('2'), 'scope released a card while its worker survived'
+        os.kill(main, signal.SIGKILL)
+        (root / 'finish').touch()
         until(lambda: available('2'))
-        print('PASS: supervisor SIGKILL triggers group cleanup before reallocation')
+        print('PASS: an orphan retains its task scope and lock until it exits')
     finally:
         (root / 'finish').touch()
         if child.poll() is None:

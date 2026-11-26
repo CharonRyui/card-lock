@@ -4,7 +4,7 @@ use std::process::{Command, ExitStatus};
 
 use anyhow::{Context, Result};
 
-pub(crate) fn run(command: &mut Command) -> Result<u8> {
+pub(crate) fn run(command: &mut Command, mut tick: impl FnMut()) -> Result<u8> {
     // SAFETY: PR_SET_CHILD_SUBREAPER takes a flag and no pointers. The flag
     // applies to this dedicated service process, not to the user command.
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } == -1 {
@@ -36,10 +36,11 @@ pub(crate) fn run(command: &mut Command) -> Result<u8> {
     drop(child);
     let mut main_status = None;
     loop {
+        tick();
         let mut raw = 0;
         // SAFETY: raw is valid writable storage. All children belong to this
         // dedicated supervisor, including detached orphans adopted by Linux.
-        let pid = unsafe { libc::waitpid(-1, &mut raw, libc::__WALL) };
+        let pid = unsafe { libc::waitpid(-1, &mut raw, libc::__WALL | libc::WNOHANG) };
         if pid > 0 {
             if pid == main_pid
                 && main_status.is_none()
@@ -47,6 +48,10 @@ pub(crate) fn run(command: &mut Command) -> Result<u8> {
             {
                 main_status = Some(ExitStatus::from_raw(raw));
             }
+            continue;
+        }
+        if pid == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
             continue;
         }
         let error = io::Error::last_os_error();

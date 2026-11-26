@@ -6,28 +6,23 @@ mod manager;
 mod protocol;
 mod registry;
 mod runner;
-mod systemd;
+mod submit;
 mod ui;
 
 use std::ffi::OsString;
-use std::os::unix::ffi::OsStrExt;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
 
 use cli::{Action, Cli};
 
-use protocol::{MAX_CARDS, RunRequest, Selection, Task, VISIBLE_DEVICES};
+use protocol::{MAX_CARDS, RunRequest, Task};
 const ERROR: u8 = 125;
 const BUSY: u8 = 75;
 
-#[derive(Debug, Serialize, Deserialize)]
 struct Job {
     request: RunRequest,
     argv: Vec<OsString>,
-    cwd: OsString,
-    env: Vec<(OsString, OsString)>,
 }
 
 fn main() -> ExitCode {
@@ -57,7 +52,7 @@ fn entry(action: Action) -> Result<u8> {
                 unsafe { libc::geteuid() } != 0,
                 "run as the submitting user, not root"
             );
-            systemd::run(&job, wait)
+            submit::run(&job, wait)
         }
         Action::Status => {
             client::status()?;
@@ -71,15 +66,13 @@ fn entry(action: Action) -> Result<u8> {
             daemon::run()?;
             Ok(0)
         }
-        Action::Worker { spec, wait_pid } => {
+        Action::OpenAttachment { path } => {
             ensure!(
                 unsafe { libc::geteuid() } != 0,
-                "worker must run as the submitting user, not root"
+                "attachment opener must not run as root"
             );
-            worker(
-                systemd::read_job(&spec)?,
-                systemd::Waiter::connect(&spec, wait_pid)?,
-            )
+            manager::open_attachment(&path)?;
+            Ok(0)
         }
     }
 }
@@ -91,20 +84,7 @@ impl Job {
             argv.first().is_some_and(|arg| !arg.is_empty()),
             "missing command after `--`"
         );
-        let env = std::env::vars_os()
-            .filter(|(key, _)| {
-                !matches!(
-                    key.as_bytes(),
-                    b"NOTIFY_SOCKET" | b"LISTEN_PID" | b"LISTEN_FDS" | b"LISTEN_FDNAMES"
-                )
-            })
-            .collect();
-        Ok(Self {
-            request,
-            argv,
-            cwd: std::env::current_dir()?.into_os_string(),
-            env,
-        })
+        Ok(Self { request, argv })
     }
 }
 
@@ -182,43 +162,4 @@ fn validate_estimate(estimate: &str) -> Result<()> {
     }
     ensure!(total > 0, "--estimate must be positive");
     Ok(())
-}
-
-fn worker(job: Job, waiter: Option<systemd::Waiter>) -> Result<u8> {
-    let service = systemd::Service::from_environment()?;
-    let mut command = Command::new(&job.argv[0]);
-    command
-        .args(&job.argv[1..])
-        .current_dir(job.cwd)
-        .env_clear()
-        .envs(job.env);
-    let assign_visible = matches!(job.request.selection, Selection::Count { .. });
-    let grant = match client::acquire(job.request)? {
-        client::Acquisition::Granted(grant) => grant,
-        client::Acquisition::Unavailable(conflict) => {
-            if let Some(waiter) = waiter {
-                waiter.unavailable()?;
-            } else {
-                ui::conflict(&conflict);
-            }
-            return Ok(BUSY);
-        }
-    };
-    if assign_visible {
-        let devices = grant
-            .devices
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        command
-            .env(VISIBLE_DEVICES, &devices)
-            .env("NPU_LOCK_ALLOCATED_DEVICES", &devices);
-    }
-    service.store_locks(&grant.files)?;
-    grant.ready()?;
-    if let Some(waiter) = waiter {
-        waiter.allow_launch()?;
-    }
-    runner::run(&mut command)
 }

@@ -13,10 +13,12 @@ Restart=on-failure
 RestartSec=1s
 UMask=0077
 NoNewPrivileges=yes
+# Keep credential switching available for host-side user-manager helpers.
+AmbientCapabilities=CAP_SETUID CAP_SETGID
 ProtectSystem=strict
 ProtectKernelTunables=yes
-ProtectControlGroups=yes
 ProtectKernelModules=yes
-ReadWritePaths=/run/npu-lock
+# The unprivileged attachment opener needs a writable cgroup mount.
+ReadWritePaths=/run/npu-lock /sys/fs/cgroup
 PrivateTmp=yes
 RestrictAddressFamilies=AF_UNIX

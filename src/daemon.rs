@@ -36,6 +36,7 @@ struct Book {
     registry: Option<Registry>,
     tasks: Vec<Registration>,
     observations: BTreeMap<String, Observation>,
+    held: BTreeMap<String, Vec<File>>,
 }
 
 impl Book {
@@ -75,6 +76,7 @@ impl Book {
             registry,
             tasks,
             observations: BTreeMap::new(),
+            held: BTreeMap::new(),
         })
     }
 
@@ -166,22 +168,16 @@ impl Book {
                     (Phase::Starting, Some(Observation::Unknown(reason))) => reason,
                     (Phase::Starting, _) => "startup handoff pending or being recovered",
                     (_, Some(Observation::Unknown(reason))) => reason,
-                    (_, Some(Observation::Matching { stored, .. }))
-                        if *stored != task.task.devices.len() =>
+                    (_, Some(Observation::Matching { stopping: false }))
+                        if self.held.contains_key(&task.identity.invocation) =>
                     {
-                        "task is live but systemd did not report all lock descriptors"
+                        row.state = State::Busy;
+                        "occupied"
                     }
-                    (_, Some(Observation::Matching { stopping, .. })) => {
-                        match locks::lock(&card_path(&self.directory, id), false) {
-                            Ok(None) if !stopping => {
-                                row.state = State::Busy;
-                                "occupied"
-                            }
-                            Ok(None) => "task is stopping; waiting for worker exit",
-                            Ok(Some(_)) => "live task has no kernel lock for this card",
-                            Err(_) => "could not check kernel lock",
-                        }
+                    (_, Some(Observation::Matching { stopping: true })) => {
+                        "task is stopping; waiting for worker exit"
                     }
+                    (_, Some(Observation::Matching { .. })) => "waiting to recover kernel locks",
                     (_, Some(Observation::Ended)) => {
                         "task ended; waiting for all kernel locks to be released"
                     }
@@ -232,41 +228,51 @@ impl Broker {
             {
                 continue;
             }
-            if observation == Observation::Ended {
-                // Hold the probes until the registry update is committed.
-                let probes = task
+            // Registrations reserve cards even while the daemon is down. On
+            // recovery, reacquire all files before reporting a healthy task.
+            if !state.held.contains_key(id) {
+                let locks = task
                     .task
                     .devices
                     .iter()
                     .map(|&card| locks::lock(&card_path(&state.directory, card), false))
                     .collect::<Result<Option<Vec<File>>>>();
-                if let Ok(Some(_probes)) = probes {
-                    if state.transact(|registry| registry.remove(&task)).is_ok() {
-                        state
-                            .tasks
-                            .retain(|current| &current.identity.invocation != id);
-                        state.observations.remove(id);
-                    }
-                    continue;
+                if let Ok(Some(files)) = locks {
+                    state.held.insert(id.clone(), files);
                 }
+            }
+            if observation == Observation::Ended
+                && state.held.contains_key(id)
+                && state.transact(|registry| registry.remove(&task)).is_ok()
+            {
+                state
+                    .tasks
+                    .retain(|current| &current.identity.invocation != id);
+                state.observations.remove(id);
+                state.held.remove(id);
+                continue;
             }
             state.observations.insert(id.to_owned(), observation);
         }
     }
 
-    fn acquire(&self, socket: &UnixStream, peer: libc::ucred, request: RunRequest) -> Result<()> {
+    fn start(&self, socket: &UnixStream, peer: libc::ucred, request: RunRequest) -> Result<()> {
         validate_request(&request)?;
-        // No user-supplied service name or PID is accepted by this interface.
-        let identity = self.manager.identify(peer)?;
-        let (registration, files) = {
+        // Avoid creating a scope for a known conflict. Check again under the
+        // book lock once the scope is ready; another task can win meanwhile.
+        let conflict = self
+            .state
+            .lock()
+            .unwrap()
+            .try_cards(&request.selection)?
+            .err();
+        if let Some(conflict) = conflict {
+            return protocol::write(socket, &Reply::Unavailable(conflict));
+        }
+        let name: String = (0..24).map(|_| fastrand::alphanumeric()).collect();
+        let scope = self.manager.prepare(peer, &name)?;
+        let registration = {
             let mut state = self.state.lock().unwrap();
-            ensure!(
-                !state
-                    .tasks
-                    .iter()
-                    .any(|task| task.identity.invocation == identity.invocation),
-                "this service invocation is already registered"
-            );
             let (devices, files): (Vec<_>, Vec<_>) = match state.try_cards(&request.selection)? {
                 Ok(locked) => locked.into_iter().unzip(),
                 Err(conflict) => {
@@ -274,60 +280,73 @@ impl Broker {
                     return protocol::write(socket, &Reply::Unavailable(conflict));
                 }
             };
-            let task = Task {
-                devices,
-                name: request.name,
-                estimate: request.estimate,
-            };
             let registration = Registration {
-                identity,
-                task,
+                identity: scope.identity.clone(),
+                task: Task {
+                    devices,
+                    name: request.name,
+                    estimate: request.estimate,
+                },
                 started: DateTime::<Utc>::from(std::time::SystemTime::now())
                     .to_rfc3339_opts(SecondsFormat::Secs, true),
                 phase: Phase::Starting,
             };
             state.transact(|registry| registry.insert(&registration))?;
+            state
+                .held
+                .insert(registration.identity.invocation.clone(), files);
             state.tasks.push(registration.clone());
-            (registration, files)
+            registration
         };
-        protocol::write(socket, &Reply::Grant(registration.task.devices.clone()))?;
-        protocol::send_fds(
-            socket,
-            b"L",
-            &files.iter().map(AsRawFd::as_raw_fd).collect::<Vec<_>>(),
-        )?;
+        protocol::write(socket, &Reply::Attach)?;
+        protocol::send_fds(socket, b"L", &[scope.attachment.as_raw_fd()])?;
         ensure!(
-            matches!(protocol::read(socket)?, Request::Ready),
-            "expected lock handoff acknowledgement"
+            matches!(protocol::read(socket)?, Request::Attached),
+            "expected task scope attachment"
         );
-        // Drop our copies first: the probes must see the manager's own locks.
-        drop(files);
-        let observation = self.manager.observe(&registration.identity);
-        ensure!(
-            matches!(observation, Observation::Matching { main_pid, stored, stopping: false } if main_pid == peer.pid as u32 && stored == registration.task.devices.len()),
-            "systemd handoff could not be verified; command not started"
-        );
+        self.manager.verify_member(&registration.identity, peer)?;
         let mut state = self.state.lock().unwrap();
-        ensure!(state.tasks.iter().any(|task| task.identity == registration.identity && task.phase == Phase::Starting), "registration changed before launch");
-        for &card in &registration.task.devices {
-            ensure!(
-                locks::lock(&card_path(&state.directory, card), false)?.is_none(),
-                "systemd lock missing for NPU {card}"
-            );
-        }
+        let index = state
+            .tasks
+            .iter()
+            .position(|task| {
+                task.identity == registration.identity && task.phase == Phase::Starting
+            })
+            .context("registration changed before launch")?;
         state.transact(|registry| {
             registry.set_phase(std::slice::from_ref(&registration), Phase::Running)
         })?;
-        state
-            .tasks
-            .iter_mut()
-            .find(|task| task.identity == registration.identity)
-            .unwrap()
-            .phase = Phase::Running;
+        state.tasks[index].phase = Phase::Running;
+        let task_id = registration.identity.invocation;
         state
             .observations
-            .insert(registration.identity.invocation, observation);
-        protocol::write(socket, &Reply::Ready)
+            .insert(task_id.clone(), Observation::Matching { stopping: false });
+        drop(state);
+        protocol::write(
+            socket,
+            &Reply::Granted {
+                devices: registration.task.devices,
+                task_id,
+            },
+        )
+    }
+
+    fn stop_task(&self, peer: libc::ucred, task_id: &str) -> Result<()> {
+        let identity = self
+            .state
+            .lock()
+            .unwrap()
+            .tasks
+            .iter()
+            .find(|task| {
+                task.identity.invocation == task_id
+                    && task.identity.uid == peer.uid
+                    && task.phase == Phase::Running
+            })
+            .context("no running task with that ID for this account")?
+            .identity
+            .clone();
+        self.manager.stop(&identity)
     }
 
     fn selection(state: &Book, devices: &[u32]) -> Result<Vec<Registration>> {
@@ -347,6 +366,10 @@ impl Broker {
                 );
                 continue;
             };
+            ensure!(
+                task.phase == Phase::Running,
+                "task is still starting; retry purge after startup"
+            );
             if selected.insert(task.identity.invocation.clone()) {
                 tasks.push(task);
             }
@@ -419,7 +442,11 @@ impl Broker {
         socket.set_write_timeout(Some(Duration::from_secs(1)))?;
         let peer = protocol::credentials(socket)?;
         match protocol::read(socket)? {
-            Request::Acquire(request) => self.acquire(socket, peer, request),
+            Request::Start(request) => self.start(socket, peer, request),
+            Request::StopTask(task_id) => {
+                self.stop_task(peer, &task_id)?;
+                protocol::write(socket, &Reply::Stopping)
+            }
             Request::Check(selection) => {
                 selection.validate()?;
                 let reply = match self.state.lock().unwrap().try_cards(&selection)? {

@@ -1,11 +1,15 @@
 use std::fs;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::protocol::Identity;
+use crate::protocol::{self, Identity};
 
 pub(crate) struct Manager {
     mount: PathBuf,
@@ -15,12 +19,26 @@ pub(crate) struct Manager {
 #[derive(PartialEq, Eq, Debug)]
 pub(crate) enum Observation {
     Ended,
-    Matching {
-        main_pid: u32,
-        stored: usize,
-        stopping: bool,
-    },
+    Matching { stopping: bool },
     Unknown(&'static str),
+}
+
+pub(crate) struct Scope {
+    pub(crate) identity: Identity,
+    pub(crate) attachment: fs::File,
+    _anchor: Anchor,
+}
+
+struct Anchor(Child);
+impl Drop for Anchor {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn valid_invocation(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) && id.bytes().any(|b| b != b'0')
 }
 
 impl Manager {
@@ -65,14 +83,105 @@ impl Manager {
         }
     }
 
-    pub(crate) fn identify(&self, peer: libc::ucred) -> Result<Identity> {
+    pub(crate) fn prepare(&self, peer: libc::ucred, name: &str) -> Result<Scope> {
         ensure!(
             peer.uid != 0 && peer.pid > 0,
-            "tasks must be submitted from a non-root systemd user service"
+            "tasks must be submitted by a non-root user"
         );
-        let groups = fs::read_to_string(format!("/proc/{}/cgroup", peer.pid))
-            .context("reading worker cgroup")?;
-        let group = groups
+        let mut identity = Identity {
+            uid: peer.uid,
+            gid: peer.gid,
+            unit: format!("npu-lock-{name}.scope"),
+            invocation: String::new(),
+            group: String::new(),
+        };
+        // systemd-run registers its own process as the temporary scope anchor.
+        // The real supervisor attaches itself, without passing a client PID
+        // to a process-migration interface.
+        let anchor = Anchor(
+            self.user_command(&identity, Command::new("/usr/bin/systemd-run"))
+                .args([
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    "--property=TimeoutStopSec=15s",
+                ])
+                .arg(format!("--unit={}", identity.unit))
+                .args(["--", "/usr/bin/sleep", "35"])
+                .stdout(Stdio::null())
+                .spawn()
+                .context("starting a temporary task scope")?,
+        );
+
+        let expected_parent = format!("user@{}.service", peer.uid);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            let info = self.show(&identity)?;
+            if info.get("ActiveState") == Some("active") {
+                let group = info.get("ControlGroup").context("missing task cgroup")?;
+                ensure!(
+                    info.get("Id") == Some(&identity.unit)
+                        && info.get("KillMode") == Some("control-group")
+                        && group.rsplit('/').next() == Some(&identity.unit)
+                        && group.split('/').any(|part| part == expected_parent)
+                        && self.process_group(anchor.0.id() as i32)? == group,
+                    "task scope identity could not be verified"
+                );
+                identity.group = group.into();
+                let invocation = info
+                    .get("InvocationID")
+                    .context("missing scope invocation")?;
+                ensure!(valid_invocation(invocation), "invalid scope invocation");
+                identity.invocation = invocation.to_ascii_lowercase();
+                let attachment = self.attachment(&identity)?;
+                return Ok(Scope {
+                    identity,
+                    attachment,
+                    _anchor: anchor,
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        anyhow::bail!("task scope did not become active")
+    }
+
+    fn attachment(&self, identity: &Identity) -> Result<fs::File> {
+        // Open with the submitter's credentials, not root's. In particular,
+        // transferring this descriptor must not delegate any root-only access.
+        let path = self.group_path(&identity.group)?.join("cgroup.procs");
+        let (local, remote) = UnixStream::pair()?;
+        local.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let exe = std::env::current_exe()?;
+        let exe = exe.to_str().context("daemon executable is not UTF-8")?;
+        let mut opener = self
+            .command(identity, exe)
+            .arg("__open-attachment")
+            .arg(path)
+            .stdin(Stdio::from(OwnedFd::from(remote)))
+            .stdout(Stdio::null())
+            .spawn()
+            .context("starting unprivileged cgroup opener")?;
+        let result = protocol::receive_fds(&local, 1);
+        let status = opener.wait()?;
+        ensure!(
+            status.success(),
+            "could not open task cgroup as the submitting user"
+        );
+        Ok(result?.pop().unwrap())
+    }
+
+    pub(crate) fn verify_member(&self, identity: &Identity, peer: libc::ucred) -> Result<()> {
+        ensure!(
+            self.observe(identity) == Observation::Matching { stopping: false }
+                && self.process_group(peer.pid)? == identity.group,
+            "supervisor did not join the task scope"
+        );
+        Ok(())
+    }
+
+    fn process_group(&self, pid: i32) -> Result<String> {
+        let groups = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+        groups
             .lines()
             .filter_map(|line| line.split_once(':'))
             .filter_map(|(_, rest)| rest.split_once(':'))
@@ -83,66 +192,15 @@ impl Manager {
                     controller.is_empty()
                 }
             })
-            .map(|(_, path)| path)
-            .context("worker has no systemd cgroup")?;
-        let unit = group.rsplit('/').next().context("missing worker service")?;
-        let suffix = unit
-            .strip_prefix("npu-lock-")
-            .and_then(|unit| unit.strip_suffix(".service"));
-        ensure!(
-            suffix.is_some_and(|suffix| (6..=32).contains(&suffix.len())
-                && suffix.bytes().all(|ch| ch.is_ascii_alphanumeric())),
-            "worker is not in a generated npu-lock user service"
-        );
-        ensure!(
-            group.len() <= 512
-                && group
-                    .split('/')
-                    .any(|part| part == format!("user@{}.service", peer.uid)),
-            "worker is not in the submitting account's user manager"
-        );
-        let mut identity = Identity {
-            uid: peer.uid,
-            gid: peer.gid,
-            unit: unit.into(),
-            invocation: String::new(),
-            group: group.into(),
-        };
-        let info = self.show(&identity)?;
-        ensure!(
-            info.get("Id") == Some(unit)
-                && info.get("LoadState") == Some("loaded")
-                && info.get("ActiveState") == Some("active")
-                && info.get("ControlGroup") == Some(group)
-                && info.number("MainPID") == Some(peer.pid as usize)
-                && info.number("NFileDescriptorStore") == Some(0)
-                && info.get("KillMode") == Some("control-group")
-                && info.get("Restart") == Some("no"),
-            "worker service identity or settings could not be verified"
-        );
-        ensure!(
-            matches!(self.populated(&identity), Ok(true)),
-            "worker cgroup is no longer populated"
-        );
-        let invocation = info
-            .get("InvocationID")
-            .context("worker has no systemd invocation ID")?;
-        ensure!(
-            invocation.len() == 32
-                && invocation.bytes().all(|b| b.is_ascii_hexdigit())
-                && invocation.bytes().any(|b| b != b'0'),
-            "invalid systemd invocation ID"
-        );
-        identity.invocation = invocation.to_ascii_lowercase();
-        Ok(identity)
+            .map(|(_, path)| path.to_owned())
+            .context("process has no systemd cgroup")
     }
 
     pub(crate) fn observe(&self, identity: &Identity) -> Observation {
+        let populated = self.populated_path(&identity.group);
         let info = match self.show(identity) {
             Ok(info) => info,
-            Err(_) if matches!(self.populated(identity), Ok(false)) => {
-                // A stopped user manager is normal after logout. Absence of both
-                // cgroups is independent evidence that the invocation has ended.
+            Err(_) if matches!(populated, Ok(false)) => {
                 let manager = format!("user@{}.service", identity.uid);
                 let parent = identity
                     .group
@@ -150,8 +208,9 @@ impl Manager {
                     .skip(1)
                     .take_while(|part| *part != manager)
                     .chain(std::iter::once(manager.as_str()))
-                    .collect::<PathBuf>();
-                return if matches!(self.populated_path(parent), Ok(false)) {
+                    .collect::<Vec<_>>()
+                    .join("/");
+                return if matches!(self.populated_path(&parent), Ok(false)) {
                     Observation::Ended
                 } else {
                     Observation::Unknown("user systemd manager query failed")
@@ -159,11 +218,9 @@ impl Manager {
             }
             Err(_) => return Observation::Unknown("user systemd manager query failed"),
         };
-        let populated = self.populated(identity);
         if matches!(populated, Ok(false))
             && (info.get("LoadState") == Some("not-found")
-                || matches!(info.get("ActiveState"), Some("inactive" | "failed"))
-                    && info.number("NFileDescriptorStore") == Some(0))
+                || matches!(info.get("ActiveState"), Some("inactive" | "failed")))
         {
             return Observation::Ended;
         }
@@ -171,21 +228,11 @@ impl Manager {
             && info.get("Id") == Some(&identity.unit)
             && info.get("InvocationID") == Some(&identity.invocation)
             && info.get("ControlGroup") == Some(&identity.group)
-            && matches!(
-                info.get("ActiveState"),
-                Some("active" | "activating" | "deactivating" | "reloading")
-            )
+            && matches!(info.get("ActiveState"), Some("active" | "deactivating"))
         {
-            if let (Some(main_pid), Some(stored)) = (
-                info.number("MainPID").and_then(|n| n.try_into().ok()),
-                info.number("NFileDescriptorStore"),
-            ) {
-                return Observation::Matching {
-                    main_pid,
-                    stored,
-                    stopping: info.get("ActiveState") == Some("deactivating"),
-                };
-            }
+            return Observation::Matching {
+                stopping: info.get("ActiveState") == Some("deactivating"),
+            };
         }
         Observation::Unknown("systemd invocation or cgroup could not be verified")
     }
@@ -219,11 +266,15 @@ impl Manager {
     }
 
     fn command(&self, identity: &Identity, program: &str) -> Command {
+        let mut cmd = Command::new("/usr/bin/timeout");
+        cmd.args(["--kill-after=1s", "3s", program]);
+        self.user_command(identity, cmd)
+    }
+
+    fn user_command(&self, identity: &Identity, mut cmd: Command) -> Command {
         // Always contact the owning user manager as that user. Never execute
         // client-controlled code, environment, paths, or unit names as root.
-        let mut cmd = Command::new("/usr/bin/timeout");
-        cmd.args(["--kill-after=1s", "3s", program])
-            .env_clear()
+        cmd.env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("LC_ALL", "C")
             .env("XDG_RUNTIME_DIR", format!("/run/user/{}", identity.uid))
@@ -239,23 +290,37 @@ impl Manager {
     }
 
     fn show(&self, identity: &Identity) -> Result<Show> {
-        let output = self.command(identity, "/usr/bin/systemctl").args(["--user", "--no-pager", "--no-ask-password", "show", "--all", "-p", "Id,LoadState,ActiveState,InvocationID,MainPID,ControlGroup,NFileDescriptorStore,KillMode,Restart", &identity.unit]).output()?;
+        let output = self
+            .command(identity, "/usr/bin/systemctl")
+            .args([
+                "--user",
+                "--no-pager",
+                "--no-ask-password",
+                "show",
+                "--all",
+                "-p",
+                "Id,LoadState,ActiveState,InvocationID,ControlGroup,KillMode",
+                &identity.unit,
+            ])
+            .output()?;
         ensure!(output.status.success(), "user systemd manager query failed");
         Ok(Show(String::from_utf8(output.stdout)?))
     }
 
-    fn populated(&self, identity: &Identity) -> Result<bool> {
-        self.populated_path(PathBuf::from(identity.group.trim_start_matches('/')))
-    }
-
-    fn populated_path(&self, relative: PathBuf) -> Result<bool> {
+    fn group_path(&self, group: &str) -> Result<PathBuf> {
+        let relative = std::path::Path::new(group.trim_start_matches('/'));
         ensure!(
-            relative
-                .components()
-                .all(|part| matches!(part, std::path::Component::Normal(_))),
+            !relative.as_os_str().is_empty()
+                && relative
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_))),
             "invalid cgroup path"
         );
-        let dir = self.mount.join(relative);
+        Ok(self.mount.join(relative))
+    }
+
+    fn populated_path(&self, group: &str) -> Result<bool> {
+        let dir = self.group_path(group)?;
         if self.legacy {
             return populated_v1(&dir);
         }
@@ -272,6 +337,21 @@ impl Manager {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+pub(crate) fn open_attachment(path: &Path) -> Result<()> {
+    // SAFETY: stdin is the socket provided by the daemon; duplicate it so Rust
+    // owns the copy, while the original standard descriptor remains untouched.
+    use std::os::fd::BorrowedFd;
+    let fd = unsafe { BorrowedFd::borrow_raw(0) }.try_clone_to_owned()?;
+    let stream = UnixStream::from(fd);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .context("opening task cgroup for self-attachment")?;
+    protocol::send_fds(&stream, b"L", &[file.as_raw_fd()])?;
+    Ok(())
 }
 
 fn populated_v1(dir: &std::path::Path) -> Result<bool> {
@@ -310,10 +390,6 @@ impl Show {
             .filter_map(|line| line.split_once('='))
             .find(|(name, _)| *name == key)
             .map(|(_, value)| value)
-    }
-
-    fn number(&self, key: &str) -> Option<usize> {
-        self.get(key)?.parse().ok()
     }
 }
 

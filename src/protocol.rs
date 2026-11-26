@@ -65,7 +65,7 @@ impl Selection {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct RunRequest {
     pub(crate) selection: Selection,
     pub(crate) name: String,
@@ -118,9 +118,10 @@ pub(crate) enum Conflict {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Request {
-    Acquire(RunRequest),
+    Start(RunRequest),
     Check(Selection),
-    Ready,
+    Attached,
+    StopTask(String),
     Status,
     Purge(Vec<u32>),
     Confirm(bool),
@@ -128,8 +129,8 @@ pub(crate) enum Request {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Reply {
-    Grant(Vec<u32>),
-    Ready,
+    Attach,
+    Granted { devices: Vec<u32>, task_id: String },
     Available,
     Unavailable(Conflict),
     Status(Vec<Card>),

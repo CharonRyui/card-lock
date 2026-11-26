@@ -41,11 +41,8 @@ pub(crate) enum Action {
     },
     #[command(hide = true)]
     Daemon,
-    #[command(name = "__worker", hide = true)]
-    Worker {
-        spec: OsString,
-        wait_pid: Option<u32>,
-    },
+    #[command(name = "__open-attachment", hide = true)]
+    OpenAttachment { path: std::path::PathBuf },
 }
 
 #[derive(Args)]

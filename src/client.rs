@@ -1,5 +1,7 @@
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, IsTerminal, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -9,12 +11,52 @@ use crate::protocol::{self, Conflict, Reply, Request, RunRequest, Selection};
 use crate::ui;
 
 fn connect() -> Result<UnixStream> {
-    let stream = UnixStream::connect(protocol::SOCKET)
-        .context("connecting to npu-lock.socket; ask an administrator to check the daemon and socket permissions")?;
-    // ensure!(
-    //     protocol::credentials(&stream)?.uid == 0,
-    //     "official socket is not owned by root"
-    // );
+    // SAFETY: the path is NUL-terminated and these flags do not take a mode.
+    let path = std::ffi::CString::new(protocol::SOCKET)?;
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error()).context("opening npu-lock.socket");
+    }
+    // SAFETY: open returned a new descriptor owned by this caller.
+    let endpoint = unsafe { File::from_raw_fd(fd) };
+    ensure!(
+        endpoint.metadata()?.file_type().is_socket(),
+        "npu-lock endpoint is not a socket"
+    );
+    let stream = UnixStream::connect(format!("/proc/self/fd/{}", endpoint.as_raw_fd()))
+        .context("connecting to npu-lock.socket; check daemon and socket permissions")?;
+    let peer = protocol::credentials(&stream)?;
+    if peer.uid != 0 {
+        let overflow: u32 = fs::read_to_string("/proc/sys/kernel/overflowuid")?
+            .trim()
+            .parse()?;
+        ensure!(peer.uid == overflow, "npu-lock peer is not root");
+        // Root is unmapped in rootless Apptainer. Only accept the endpoint
+        // explicitly supplied by the operator as an individual read-only bind.
+        let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+        let mount_id = fs::read_to_string(format!("/proc/self/fdinfo/{}", endpoint.as_raw_fd()))?;
+        let mount_id = mount_id
+            .lines()
+            .find_map(|line| line.strip_prefix("mnt_id:"))
+            .context("missing socket mount ID")?
+            .trim();
+        ensure!(
+            mounts.lines().any(|line| {
+                let fields = line.split_whitespace().take(6).collect::<Vec<_>>();
+                fields.len() == 6
+                    && fields[0] == mount_id
+                    && fields[4] == protocol::SOCKET
+                    && fields[5].split(',').any(|flag| flag == "ro")
+            }),
+            "npu-lock peer is not root; bind the host control socket read-only at {}",
+            protocol::SOCKET
+        );
+    }
     stream.set_read_timeout(Some(Duration::from_secs(25)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     Ok(stream)
@@ -27,52 +69,48 @@ fn reply(stream: &UnixStream) -> Result<Reply> {
     }
 }
 
-pub(crate) struct Grant {
-    stream: UnixStream,
-    pub(crate) devices: Vec<u32>,
-    pub(crate) files: Vec<File>,
-}
-
-impl Grant {
-    pub(crate) fn ready(self) -> Result<()> {
-        // The manager has its copies. Do not keep a descriptor in the command.
-        drop(self.files);
-        protocol::write(&self.stream, &Request::Ready)?;
-        ensure!(
-            matches!(reply(&self.stream)?, Reply::Ready),
-            "invalid launch acknowledgement"
-        );
-        Ok(())
-    }
-}
-
 pub(crate) enum Acquisition {
-    Granted(Grant),
+    Granted { devices: Vec<u32>, task_id: String },
     Unavailable(Conflict),
 }
 
-pub(crate) fn acquire(request: RunRequest) -> Result<Acquisition> {
+pub(crate) fn acquire(request: &RunRequest) -> Result<Acquisition> {
     let stream = connect()?;
-    let selection = request.selection.clone();
-    protocol::write(&stream, &Request::Acquire(request))?;
+    protocol::write(&stream, &Request::Start(request.clone()))?;
     match reply(&stream)? {
-        Reply::Grant(devices) => {
-            crate::validate_devices(&devices)?;
-            ensure!(
-                devices.len() == selection.required()
-                    && devices.iter().all(|&id| selection.permits(id)),
-                "daemon granted unexpected NPU IDs"
-            );
-            let files = protocol::receive_fds(&stream, devices.len())?;
-            Ok(Acquisition::Granted(Grant {
-                stream,
-                devices,
-                files,
-            }))
-        }
-        Reply::Unavailable(conflict) => Ok(Acquisition::Unavailable(conflict)),
-        _ => bail!("invalid lock response"),
+        Reply::Attach => {}
+        Reply::Unavailable(conflict) => return Ok(Acquisition::Unavailable(conflict)),
+        _ => bail!("invalid task scope response; check daemon and client versions"),
     }
+    let mut files = protocol::receive_fds(&stream, 1)?;
+    // Zero means the writer itself, in either PID namespace. The daemon
+    // never passes a client PID to a process-migration interface.
+    files
+        .pop()
+        .unwrap()
+        .write_all(b"0\n")
+        .context("joining task cgroup")?;
+    protocol::write(&stream, &Request::Attached)?;
+    let Reply::Granted { devices, task_id } = reply(&stream)? else {
+        bail!("invalid task launch permit")
+    };
+    crate::validate_devices(&devices)?;
+    ensure!(
+        devices.len() == request.selection.required()
+            && devices.iter().all(|&id| request.selection.permits(id)),
+        "daemon granted unexpected NPU IDs"
+    );
+    Ok(Acquisition::Granted { devices, task_id })
+}
+
+pub(crate) fn stop(task_id: &str) -> Result<()> {
+    let stream = connect()?;
+    protocol::write(&stream, &Request::StopTask(task_id.to_owned()))?;
+    ensure!(
+        matches!(reply(&stream)?, Reply::Stopping),
+        "invalid stop acknowledgement"
+    );
+    Ok(())
 }
 
 pub(crate) fn available(selection: &Selection) -> Result<bool> {
