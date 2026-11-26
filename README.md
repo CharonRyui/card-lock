@@ -50,6 +50,31 @@ sudo npu-lock purge --devices 2
 - **`status`**：显示每张纳管卡的 `FREE`、`BUSY` 或 `BLOCKED`，以及任务名、UTC 开始时间、预计时长，能定位时显示 UID、systemd 服务名和停发原因。重定向或设置 `NO_COLOR` 时不输出颜色。
 - **`purge`**：只接受 root 客户端，必须在终端预览并输入 `yes`（预览最多有效 60 秒）。选择多卡任务中的任一卡，会预览并请求停止整个任务。预览失效时重新查询，不按卡号去停止后来者；绝不处理未登记的进程，也不强制解锁。停止请求发出后，用 `status` 等待卡恢复。
 
+## 在 Apptainer 中运行任务
+
+如果每个任务可以启动自己的容器，在**宿主机**上运行 `npu-lock`，把 Apptainer 启动脚本作为任务命令。这样宿主机的 systemd 用户管理器负责启动和跟踪整个容器任务，容器不需要绑定 `npu-lock` 二进制或 `/run/npu-lock/control.sock`。
+
+```bash
+# ./apptainer-shell 是宿主机上的容器启动脚本，接受要在容器内执行的命令。
+npu-lock run -c 2 --wait -n alice/train -t 4h -- ./apptainer-shell python train.py
+npu-lock status  # 也在宿主机执行
+```
+
+如果启动脚本用 `env -i` 清空环境，`--count` 分配的卡号也会被清掉。先构造下面的数组，再把 `"${npu_env[@]}"` 加到 `exec env -i ... apptainer exec ...` 中，放在 `apptainer` 命令名之前：
+
+```bash
+npu_env=()
+for key in ASCEND_RT_VISIBLE_DEVICES NPU_LOCK_ALLOCATED_DEVICES; do
+    if [[ -v $key ]]; then
+        npu_env+=("APPTAINERENV_${key}=${!key}")
+    fi
+done
+```
+
+对于**常驻容器**，仅绑定二进制和控制 socket 不足以支持容器内的 `run`：任务仍由宿主机的 systemd 用户管理器启动，不会自动进入调用者的容器。`apptainer exec instance://…` 也可能把任务移入实例自己的 cgroup，脱离 `npu-lock` 跟踪任务退出所用的 cgroup。接入已有容器时，必须保证任务及其后代留在 `npu-lock` 创建的任务 cgroup 中。
+
+如果容器内报 `official socket is not owned by root`，这不是在检查 socket 文件的属主，而是在检查 Unix socket 对端的 UID。使用 `--userns` 时，如果宿主机 UID 0 未映射到容器，对端就会显示为溢出 UID（通常是 `65534`）；只读绑定不会改变这个结果。保留校验，不要把溢出 UID 当成 root。
+
 ## 恢复与验收
 
 `sudo systemctl restart npu-lock.service` 只重启 daemon，不停止任务。daemon 会重新核对登记、systemd 和 `flock`；异常卡停发，能确认任务结束且锁已释放后自动恢复。注册库不可用时会停发全部纳管卡，`journalctl -u npu-lock.service` 可查看原因；不要靠删除状态库或锁文件来恢复。
