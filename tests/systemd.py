@@ -112,6 +112,7 @@ with tempfile.TemporaryDirectory(prefix="card-lock-test-") as tmp:
                  'printf "%s\\n" "$PWD" "$TEST_LITERAL" "$1"; cat /proc/self/cgroup; exit 23',
                  'job', '${HOME}')
     assert result.returncode == 23, result.stderr
+    assert result.stderr.splitlines() == ['card-lock: [STARTING] "normal"  |  cards: 0, 2'], result
     values = result.stdout.splitlines()
     assert values[:3] == [tmp, 'literal $HOME', '${HOME}'], result.stdout
     assert any(re.search(r'/card-lock-[A-Za-z0-9]+\.scope$', line) for line in values[3:]), values
@@ -215,7 +216,7 @@ with tempfile.TemporaryDirectory(prefix="card-lock-test-") as tmp:
                                       'CARD_LOCK_ALLOCATED_DEVICES', wait=True),
                             env=visible, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0 and result.stdout.splitlines() == ['2', '2'], result
-    assert result.stderr.splitlines() == ['card-lock: starting task "count-test" on cards 2'], result
+    assert result.stderr.splitlines() == ['card-lock: [STARTING] "count-test"  |  cards: 2'], result
     result = subprocess.run(count_argv(2, '/bin/true', wait=True), env=visible,
                             capture_output=True, text=True, timeout=10)
     assert result.returncode == 125 and 'exceeds' in result.stderr, result
@@ -229,6 +230,7 @@ with tempfile.TemporaryDirectory(prefix="card-lock-test-") as tmp:
     result = subprocess.run(count_argv(2, '/usr/bin/env', '-0'),
                             env=unchanged, capture_output=True, timeout=10)
     assert result.returncode == 0, result
+    assert result.stderr.splitlines() == [b'card-lock: [STARTING] "count-test"  |  cards: 0, 2'], result
     actual = dict(entry.split(b'=', 1) for entry in result.stdout.split(b'\0') if entry)
     assert actual == {os.fsencode(key): os.fsencode(value) for key, value in expected.items()}
     until(lambda: available('0,2'))
@@ -243,6 +245,7 @@ with tempfile.TemporaryDirectory(prefix="card-lock-test-") as tmp:
         result = subprocess.run(count_argv(2, '/bin/true'), env=visible,
                                 capture_output=True, text=True, timeout=10)
         assert result.returncode == 75 and 'only 1' in result.stderr, result
+        assert '[STARTING]' not in result.stderr, result
         assert available('0'), 'count did not roll back its partial claim'
 
         waiter = subprocess.Popen(count_argv(2, '/bin/sh', '-c',
@@ -259,7 +262,7 @@ with tempfile.TemporaryDirectory(prefix="card-lock-test-") as tmp:
                 selector.register(pending.stderr, selectors.EVENT_READ)
                 assert selector.select(timeout=5), 'waiter did not report waiting'
                 line = pending.stderr.readline()
-                assert f'waiting for cards: {reason} (Ctrl+C to cancel)' in line, line
+                assert line.rstrip() == f'card-lock: [WAITING] {reason}  |  Ctrl+C to cancel', line
             assert pending.poll() is None
         assert available('0'), 'waiting reserved a free card'
         assert not (root / 'waited').exists()
@@ -271,7 +274,7 @@ with tempfile.TemporaryDirectory(prefix="card-lock-test-") as tmp:
         assert child.wait(timeout=10) == 137
         assert waiter.wait(timeout=12) == 75, 'command exit 75 was mistaken for contention'
         notes = waiter.stderr.read().splitlines()
-        assert notes == ['card-lock: starting task "count-test" on cards 0,2'], notes
+        assert notes == ['card-lock: [STARTING] "count-test"  |  cards: 0, 2'], notes
         assert (root / 'waited').read_text().splitlines() == ['0,2 0,2']
         assert not (root / 'canceled').exists()
         until(lambda: available('0,2'))

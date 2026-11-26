@@ -37,10 +37,7 @@ pub(crate) fn run(job: &Job, wait: bool) -> Result<u8> {
         if let Some(conflict) = conflict {
             let reason = ui::wait_reason(&conflict);
             if reason != last_wait {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "card-lock: waiting for cards: {reason} (Ctrl+C to cancel)"
-                );
+                ui::waiting(&reason);
                 last_wait = reason;
             }
         } else {
@@ -49,10 +46,7 @@ pub(crate) fn run(job: &Job, wait: bool) -> Result<u8> {
                 return Ok(code);
             }
             if last_warning.is_none_or(|last| last.elapsed() >= Duration::from_secs(5)) {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "card-lock: warning: cards became unavailable before launch; continuing to wait"
-                );
+                ui::retrying();
                 last_warning = Some(Instant::now());
             }
         }
@@ -183,20 +177,14 @@ fn supervise(job: &Job, parent: &mut UnixStream, wait: bool) -> Result<u8> {
     ] {
         command.env_remove(key);
     }
-    let devices = crate::format_devices(&devices);
     if matches!(job.request.selection, Selection::Count { .. }) {
+        let allocated = crate::format_devices(&devices);
         if let Some(name) = &job.visibility_env {
-            command.env(name, &devices);
+            command.env(name, &allocated);
         }
-        command.env("CARD_LOCK_ALLOCATED_DEVICES", &devices);
+        command.env("CARD_LOCK_ALLOCATED_DEVICES", &allocated);
     }
-    if wait {
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "card-lock: starting task {:?} on cards {devices}",
-            job.request.name
-        );
-    }
+    ui::starting(&job.request.name, &devices);
     let mut stopping = false;
     runner::run(&mut command, || {
         if !stopping && SIGNAL.load(Relaxed) == libc::SIGTERM {

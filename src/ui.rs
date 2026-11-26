@@ -37,6 +37,47 @@ pub(crate) fn error(message: &str) {
     );
 }
 
+fn progress(
+    label: &str,
+    style: impl FnOnce(&str) -> ColoredString,
+    message: std::fmt::Arguments<'_>,
+) {
+    let stderr = io::stderr();
+    let enabled = color(&stderr);
+    let prefix = paint("card-lock:", enabled, |s| s.dimmed());
+    let badge = paint(label, enabled, style);
+    // A closed stderr must not prevent the task from launching.
+    let _ = writeln!(stderr.lock(), "{prefix} {badge} {message}");
+}
+
+fn card_list(devices: &[u32]) -> String {
+    crate::format_devices(devices).replace(',', ", ")
+}
+
+pub(crate) fn waiting(reason: &str) {
+    progress(
+        "[WAITING]",
+        |s| s.yellow().bold(),
+        format_args!("{reason}  |  Ctrl+C to cancel"),
+    );
+}
+
+pub(crate) fn retrying() {
+    progress(
+        "[RETRY]",
+        |s| s.yellow().bold(),
+        format_args!("cards were taken before launch; continuing to wait"),
+    );
+}
+
+pub(crate) fn starting(name: &str, devices: &[u32]) {
+    progress(
+        "[STARTING]",
+        |s| s.green().bold(),
+        format_args!("{name:?}  |  cards: {}", card_list(devices)),
+    );
+}
+
 pub(crate) fn wait_reason(conflict: &Conflict) -> String {
     match conflict {
         Conflict::Device { card, unavailable } => {
@@ -45,7 +86,7 @@ pub(crate) fn wait_reason(conflict: &Conflict) -> String {
             } else {
                 unavailable
             };
-            format!("unavailable cards: {}", crate::format_devices(ids))
+            format!("unavailable cards: {}", card_list(ids))
         }
         Conflict::Count {
             requested,
