@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 
 use crate::client::{self, Acquisition};
-use crate::protocol::{Selection, VISIBLE_DEVICES};
+use crate::protocol::Selection;
 use crate::{BUSY, ERROR, Job, runner, ui};
 
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -139,7 +139,7 @@ fn supervise(job: &Job, parent: &mut UnixStream, wait: bool) -> Result<u8> {
     let (devices, task_id) = match client::acquire(&job.request)? {
         Acquisition::Unavailable(conflict) => {
             if !wait {
-                ui::conflict(&conflict);
+                ui::conflict(&conflict, job.visibility_env.as_deref());
             }
             parent.write_all(b"B")?;
             return Ok(BUSY);
@@ -176,9 +176,10 @@ fn supervise(job: &Job, parent: &mut UnixStream, wait: bool) -> Result<u8> {
             .map(u32::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        command
-            .env(VISIBLE_DEVICES, &devices)
-            .env("NPU_LOCK_ALLOCATED_DEVICES", &devices);
+        if let Some(name) = &job.visibility_env {
+            command.env(name, &devices);
+        }
+        command.env("NPU_LOCK_ALLOCATED_DEVICES", &devices);
     }
     let mut stopping = false;
     runner::run(&mut command, || {

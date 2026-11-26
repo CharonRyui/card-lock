@@ -68,6 +68,7 @@ def until(predicate, timeout=8):
 with tempfile.TemporaryDirectory(prefix="npu-lock-test-") as tmp:
     root = pathlib.Path(tmp)
     env = dict(os.environ, TEST_LITERAL="literal $HOME")
+    env.pop("NPU_LOCK_VISIBLE_DEVICES_ENV", None)
 
     def argv(devices, name, estimate, *cmd):
         return [BINARY, "run", "--devices", devices, "--name", name,
@@ -215,6 +216,22 @@ with tempfile.TemporaryDirectory(prefix="npu-lock-test-") as tmp:
     assert result.returncode == 125 and 'exceeds' in result.stderr, result
     until(lambda: available('0,2'))
     print('PASS: count selects only visible managed cards and reports their host IDs')
+
+    custom = dict(env, NPU_LOCK_VISIBLE_DEVICES_ENV='CUDA_VISIBLE_DEVICES',
+                  ASCEND_RT_VISIBLE_DEVICES='99', CUDA_VISIBLE_DEVICES='2,99')
+    result = subprocess.run(count_argv(1, '/usr/bin/printenv', 'CUDA_VISIBLE_DEVICES',
+                                      'NPU_LOCK_ALLOCATED_DEVICES', 'ASCEND_RT_VISIBLE_DEVICES'),
+                            env=custom, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0 and result.stdout.splitlines() == ['2', '2', '99'], result
+    until(lambda: available('0,2'))
+
+    disabled = dict(env, NPU_LOCK_VISIBLE_DEVICES_ENV='', ASCEND_RT_VISIBLE_DEVICES='not-a-card')
+    result = subprocess.run(count_argv(2, '/usr/bin/printenv', 'NPU_LOCK_ALLOCATED_DEVICES',
+                                      'ASCEND_RT_VISIBLE_DEVICES'),
+                            env=disabled, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0 and result.stdout.splitlines() == ['0,2', 'not-a-card'], result
+    until(lambda: available('0,2'))
+    print('PASS: count can use another visibility variable or leave visibility unchanged')
 
     child = start_worker()
     waiter = canceled = None

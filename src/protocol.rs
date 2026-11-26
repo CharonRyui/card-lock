@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub(crate) const SOCKET: &str = "/run/npu-lock/control.sock";
 pub(crate) const MAX_CARDS: usize = 64;
-pub(crate) const VISIBLE_DEVICES: &str = "ASCEND_RT_VISIBLE_DEVICES";
 const FRAME_LIMIT: usize = 128 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

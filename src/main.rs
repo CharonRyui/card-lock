@@ -23,6 +23,7 @@ const BUSY: u8 = 75;
 struct Job {
     request: RunRequest,
     argv: Vec<OsString>,
+    visibility_env: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -78,13 +79,21 @@ fn entry(action: Action) -> Result<u8> {
 }
 
 impl Job {
-    fn new(request: RunRequest, argv: Vec<OsString>) -> Result<Self> {
+    fn new(
+        request: RunRequest,
+        argv: Vec<OsString>,
+        visibility_env: Option<String>,
+    ) -> Result<Self> {
         validate_request(&request)?;
         ensure!(
             argv.first().is_some_and(|arg| !arg.is_empty()),
             "missing command after `--`"
         );
-        Ok(Self { request, argv })
+        Ok(Self {
+            request,
+            argv,
+            visibility_env,
+        })
     }
 }
 

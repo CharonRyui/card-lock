@@ -37,7 +37,7 @@ pub(crate) fn error(message: &str) {
     );
 }
 
-pub(crate) fn conflict(conflict: &Conflict) {
+pub(crate) fn conflict(conflict: &Conflict, visibility_env: Option<&str>) {
     let Conflict::Device(card) = conflict else {
         if let Conflict::Count {
             requested,
@@ -45,8 +45,13 @@ pub(crate) fn conflict(conflict: &Conflict) {
         } = conflict
         {
             eprintln!(
-                "npu-lock: requested {requested} NPU cards, but only {available} visible, use `ASCEND_RT_VISIBLE_DEVICES=0,1,2...` to set visible cards. Managed cards are free; command not started"
+                "npu-lock: requested {requested} cards, but only {available} are available within the configured selection; command not started"
             );
+            if let Some(name) = visibility_env {
+                eprintln!(
+                    "npu-lock: {name} can restrict the selection to a comma-separated list of host card IDs"
+                );
+            }
         }
         return;
     };

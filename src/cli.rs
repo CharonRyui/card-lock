@@ -4,10 +4,13 @@ use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use anyhow::Context;
 
-use crate::protocol::{MAX_CARDS, RunRequest, Selection, VISIBLE_DEVICES};
+use crate::protocol::{MAX_CARDS, RunRequest, Selection};
+
+const VISIBILITY_SETTING: &str = "NPU_LOCK_VISIBLE_DEVICES_ENV";
+const DEFAULT_VISIBILITY: &str = "ASCEND_RT_VISIBLE_DEVICES";
 
 #[derive(Parser)]
-#[command(version, about = "Cooperative locking for Ascend NPUs")]
+#[command(version, about = "Cooperative locking for accelerator cards")]
 pub(crate) struct Cli {
     #[command(subcommand)]
     pub(crate) command: Action,
@@ -26,7 +29,7 @@ impl Cli {
 
 #[derive(Subcommand)]
 pub(crate) enum Action {
-    /// Acquire NPU cards and run a command.
+    /// Acquire cards and run a command.
     #[command(
         after_help = "Example: npu-lock run -d/--devices 0,2 -n/--name alice/eval -t/--estimate 2h -- python eval.py"
     )]
@@ -52,7 +55,13 @@ pub(crate) struct RunArgs {
     #[arg(long, short='d',value_name = "IDS", value_parser = parse_device_list)]
     devices: Option<DeviceList>,
     /// Randomly select this many visible and managed cards.
-    #[arg(long, short = 'c', value_name = "N", value_parser = parse_count)]
+    #[arg(
+        long,
+        short = 'c',
+        value_name = "N",
+        value_parser = parse_count,
+        long_help = "Randomly select this many visible and managed cards. NPU_LOCK_VISIBLE_DEVICES_ENV selects the runtime variable (default: ASCEND_RT_VISIBLE_DEVICES; empty: leave visibility unchanged)."
+    )]
     count: Option<usize>,
     /// Wait until all requested cards can be acquired.
     #[arg(long)]
@@ -89,21 +98,58 @@ fn parse_count(value: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("--count must be between 1 and {MAX_CARDS}"))
 }
 
+fn visibility_env() -> anyhow::Result<Option<String>> {
+    let Some(name) = std::env::var_os(VISIBILITY_SETTING) else {
+        return Ok(Some(DEFAULT_VISIBILITY.into()));
+    };
+    let name = name
+        .to_str()
+        .with_context(|| format!("invalid {VISIBILITY_SETTING}: expected a variable name"))?;
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let mut bytes = name.bytes();
+    anyhow::ensure!(
+        bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        "invalid {VISIBILITY_SETTING}: expected an environment variable name"
+    );
+    anyhow::ensure!(
+        !matches!(
+            name,
+            "NOTIFY_SOCKET"
+                | "LISTEN_PID"
+                | "LISTEN_FDS"
+                | "LISTEN_FDNAMES"
+                | VISIBILITY_SETTING
+                | "NPU_LOCK_ALLOCATED_DEVICES"
+        ),
+        "invalid {VISIBILITY_SETTING}: {name} is reserved"
+    );
+    Ok(Some(name.into()))
+}
+
 impl RunArgs {
     pub(crate) fn into_job(self) -> anyhow::Result<crate::Job> {
-        let selection = match (self.devices, self.count) {
-            (Some(devices), None) => Selection::Devices(devices.0),
+        let (selection, visibility_env) = match (self.devices, self.count) {
+            (Some(devices), None) => (Selection::Devices(devices.0), None),
             (None, Some(count)) => {
-                let visible = std::env::var_os(VISIBLE_DEVICES)
-                    .map(|value| {
-                        let value = value
-                            .to_str()
-                            .context("expected a comma-separated list of NPU IDs")?;
-                        crate::parse_devices(value)
-                    })
-                    .transpose()
-                    .with_context(|| format!("invalid {VISIBLE_DEVICES}"))?;
-                Selection::Count { count, visible }
+                let name = visibility_env()?;
+                let visible = match name.as_deref() {
+                    Some(name) => std::env::var_os(name)
+                        .map(|value| {
+                            let value = value
+                                .to_str()
+                                .context("expected a comma-separated list of card IDs")?;
+                            crate::parse_devices(value)
+                        })
+                        .transpose()
+                        .with_context(|| format!("invalid {name}"))?,
+                    None => None,
+                };
+                (Selection::Count { count, visible }, name)
             }
             _ => anyhow::bail!("specify exactly one of --devices and --count"),
         };
@@ -112,7 +158,7 @@ impl RunArgs {
             name: self.name,
             estimate: self.estimate,
         };
-        crate::Job::new(request, self.argv)
+        crate::Job::new(request, self.argv, visibility_env)
     }
 }
 

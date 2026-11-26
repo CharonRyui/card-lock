@@ -67,6 +67,7 @@ fn count_and_visibility_are_validated_before_waiting() {
         ("1", "3,03", "duplicate NPU ID"),
     ] {
         let result = Command::new(env!("CARGO_BIN_EXE_npu-lock"))
+            .env_remove("NPU_LOCK_VISIBLE_DEVICES_ENV")
             .env("ASCEND_RT_VISIBLE_DEVICES", visible)
             .args([
                 "run", "-c", count, "--wait", "-n", "test", "-t", "1m", "--", "true",
@@ -79,5 +80,26 @@ fn count_and_visibility_are_validated_before_waiting() {
             stderr.contains(expected) && !stderr.contains("unexpected argument"),
             "{stderr}"
         );
+    }
+}
+
+#[test]
+fn count_validates_the_configured_visibility_variable() {
+    for (variable, expected) in [
+        ("CUDA_VISIBLE_DEVICES", "invalid CUDA_VISIBLE_DEVICES"),
+        ("CUDA=DEVICES", "invalid NPU_LOCK_VISIBLE_DEVICES_ENV"),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_npu-lock"))
+            .env("NPU_LOCK_VISIBLE_DEVICES_ENV", variable)
+            .env("ASCEND_RT_VISIBLE_DEVICES", "0")
+            .env("CUDA_VISIBLE_DEVICES", "0,,2")
+            .args([
+                "run", "-c", "1", "--wait", "-n", "test", "-t", "1m", "--", "true",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(125));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
     }
 }
