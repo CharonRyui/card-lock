@@ -206,8 +206,9 @@ with tempfile.TemporaryDirectory(prefix="card-lock-test-") as tmp:
         return [BINARY, 'run', '-c', str(count), '-n', 'count-test', '-t', '1m',
                 *(['--wait'] if wait else []), '--', *cmd]
 
-    visible = dict(env, ASCEND_RT_VISIBLE_DEVICES='2,99')
-    result = subprocess.run(count_argv(1, '/usr/bin/printenv', 'ASCEND_RT_VISIBLE_DEVICES',
+    visible = dict(env, CARD_LOCK_VISIBLE_DEVICES_ENV='TEST_VISIBLE_DEVICES',
+                   TEST_VISIBLE_DEVICES='2,99')
+    result = subprocess.run(count_argv(1, '/usr/bin/printenv', 'TEST_VISIBLE_DEVICES',
                                       'CARD_LOCK_ALLOCATED_DEVICES'),
                             env=visible, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0 and result.stdout.splitlines() == ['2', '2'], result
@@ -217,34 +218,32 @@ with tempfile.TemporaryDirectory(prefix="card-lock-test-") as tmp:
     until(lambda: available('0,2'))
     print('PASS: count selects only visible managed cards and reports their host IDs')
 
-    custom = dict(env, CARD_LOCK_VISIBLE_DEVICES_ENV='CUDA_VISIBLE_DEVICES',
-                  ASCEND_RT_VISIBLE_DEVICES='99', CUDA_VISIBLE_DEVICES='2,99')
-    result = subprocess.run(count_argv(1, '/usr/bin/printenv', 'CUDA_VISIBLE_DEVICES',
-                                      'CARD_LOCK_ALLOCATED_DEVICES', 'ASCEND_RT_VISIBLE_DEVICES'),
-                            env=custom, capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0 and result.stdout.splitlines() == ['2', '2', '99'], result
-    until(lambda: available('0,2'))
-
-    disabled = dict(env, CARD_LOCK_VISIBLE_DEVICES_ENV='', ASCEND_RT_VISIBLE_DEVICES='not-a-card')
-    result = subprocess.run(count_argv(2, '/usr/bin/printenv', 'CARD_LOCK_ALLOCATED_DEVICES',
-                                      'ASCEND_RT_VISIBLE_DEVICES'),
-                            env=disabled, capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0 and result.stdout.splitlines() == ['0,2', 'not-a-card'], result
-    until(lambda: available('0,2'))
-    print('PASS: count can use another visibility variable or leave visibility unchanged')
+    for setting in ({}, {'CARD_LOCK_VISIBLE_DEVICES_ENV': ''}):
+        unchanged = dict(env, TEST_VISIBLE_DEVICES='not-a-card', **setting)
+        expected = dict(unchanged, CARD_LOCK_ALLOCATED_DEVICES='0,2')
+        for key in ('NOTIFY_SOCKET', 'LISTEN_PID', 'LISTEN_FDS', 'LISTEN_FDNAMES'):
+            expected.pop(key, None)
+        result = subprocess.run(count_argv(2, '/usr/bin/env', '-0'),
+                                env=unchanged, capture_output=True, timeout=10)
+        assert result.returncode == 0, result
+        actual = dict(entry.split(b'=', 1) for entry in result.stdout.split(b'\0') if entry)
+        assert actual == {os.fsencode(key): os.fsencode(value) for key, value in expected.items()}
+        until(lambda: available('0,2'))
+    print('PASS: count leaves runtime visibility unchanged by default or when disabled')
 
     child = start_worker()
     waiter = canceled = None
     try:
         main = until(lambda: read_pid('main'))
-        visible = dict(env, ASCEND_RT_VISIBLE_DEVICES='0,2')
+        visible = dict(env, CARD_LOCK_VISIBLE_DEVICES_ENV='TEST_VISIBLE_DEVICES',
+                       TEST_VISIBLE_DEVICES='0,2')
         result = subprocess.run(count_argv(2, '/bin/true'), env=visible,
                                 capture_output=True, text=True, timeout=10)
         assert result.returncode == 75 and 'only 1' in result.stderr, result
         assert available('0'), 'count did not roll back its partial claim'
 
         waiter = subprocess.Popen(count_argv(2, '/bin/sh', '-c',
-            'echo "$ASCEND_RT_VISIBLE_DEVICES $CARD_LOCK_ALLOCATED_DEVICES" >> waited; exit 75',
+            'echo "$TEST_VISIBLE_DEVICES $CARD_LOCK_ALLOCATED_DEVICES" >> waited; exit 75',
             wait=True), env=visible, cwd=tmp, stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         canceled_argv = argv('2', 'cancel-test', '1m', '/usr/bin/touch', 'canceled')

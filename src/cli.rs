@@ -7,7 +7,6 @@ use anyhow::Context;
 use crate::protocol::{MAX_CARDS, RunRequest, Selection};
 
 const VISIBILITY_SETTING: &str = "CARD_LOCK_VISIBLE_DEVICES_ENV";
-const DEFAULT_VISIBILITY: &str = "ASCEND_RT_VISIBLE_DEVICES";
 
 #[derive(Parser)]
 #[command(version, about = "Cooperative locking for accelerator cards")]
@@ -60,7 +59,7 @@ pub(crate) struct RunArgs {
         short = 'c',
         value_name = "N",
         value_parser = parse_count,
-        long_help = "Randomly select this many visible and managed cards. CARD_LOCK_VISIBLE_DEVICES_ENV selects the runtime variable (default: ASCEND_RT_VISIBLE_DEVICES; empty: leave visibility unchanged)."
+        long_help = "Randomly select this many visible and managed cards. CARD_LOCK_VISIBLE_DEVICES_ENV selects the runtime variable (unset or empty: leave visibility unchanged)."
     )]
     count: Option<usize>,
     /// Wait until all requested cards can be acquired.
@@ -100,7 +99,7 @@ fn parse_count(value: &str) -> Result<usize, String> {
 
 fn visibility_env() -> anyhow::Result<Option<String>> {
     let Some(name) = std::env::var_os(VISIBILITY_SETTING) else {
-        return Ok(Some(DEFAULT_VISIBILITY.into()));
+        return Ok(None);
     };
     let name = name
         .to_str()

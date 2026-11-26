@@ -1,6 +1,6 @@
 # card-lock
 
-加速卡的单机协作锁，默认兼容昇腾的设备可见性设置。同一个 Rust 二进制提供 `run`、`status` 和管理员 `purge`；systemd 按需启动 root daemon。客户端在当前环境中启动命令；宿主机 daemon 管理分卡和独立任务 scope（用于追踪和清理进程），**不执行用户命令**。这是协作锁，不限制系统级设备访问权限；`FREE` 表示锁可分配，不代表卡上一定没有进程。
+加速卡的单机协作锁，不依赖特定厂商的驱动或设备节点。同一个 Rust 二进制提供 `run`、`status` 和管理员 `purge`；systemd 按需启动 root daemon。客户端在当前环境中启动命令；宿主机 daemon 管理分卡和独立任务 scope（用于追踪和清理进程），**不执行用户命令**。这是协作锁，不限制系统级设备访问权限；`FREE` 表示锁可分配，不代表卡上一定没有进程。
 
 ## 部署
 
@@ -44,7 +44,8 @@ socket 由 systemd 管理；普通用户不能启动官方 daemon。`/run/card-l
 
 ```bash
 card-lock run --devices 0,2 --name alice/llama-eval --estimate 2h30m -- python eval.py
-ASCEND_RT_VISIBLE_DEVICES=2,3,5 card-lock run -c 2 --wait -n alice/train -t 4h -- python train.py
+CARD_LOCK_VISIBLE_DEVICES_ENV=CUDA_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES=2,3,5 \
+    card-lock run -c 2 --wait -n alice/train -t 4h -- python train.py
 card-lock run --devices 1 --name interactive-test --estimate 30m -- bash
 card-lock status
 sudo card-lock purge --devices 2
@@ -59,7 +60,7 @@ sudo card-lock purge --devices 2
 
 ## 配置可见设备变量
 
-在调用 `card-lock run -c` 的环境中设置 `CARD_LOCK_VISIBLE_DEVICES_ENV`（容器里调用就在容器里设）。默认是 `ASCEND_RT_VISIBLE_DEVICES`；例如 NVIDIA 的数字编号与纳管卡号一致时，可以这样用：
+默认不读取或修改任何运行时的设备可见性。需要联动时，在调用 `card-lock run -c` 的环境中把 `CARD_LOCK_VISIBLE_DEVICES_ENV` 设为运行时变量的**名字**（容器里调用就在容器里设）。例如 NVIDIA 的数字编号与纳管卡号一致时：
 
 ```bash
 CARD_LOCK_VISIBLE_DEVICES_ENV=CUDA_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES=0,2 \
@@ -68,7 +69,7 @@ CARD_LOCK_VISIBLE_DEVICES_ENV=CUDA_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES=0,2 \
 
 `--count` 读取所选变量作为候选列表，再把分配的卡号写回**子命令**的同名变量。该变量未设置时，所有纳管卡都可参与；已设置但为空、不是逗号分隔的数字卡号，或候选总数不足时会报错。UUID、MIG 标识和容器与宿主机卡号之间的转换不在此配置的范围内。AMD 可根据运行时选用 `ROCR_VISIBLE_DEVICES` 等变量，前提同样是编号一致。
 
-设 `CARD_LOCK_VISIBLE_DEVICES_ENV=` 可关闭这一读写：所有纳管卡都可参与，子命令仍收到 `CARD_LOCK_ALLOCATED_DEVICES`，已有可见设备变量保持原样，由调用方自行设置设备可见性。
+不设置 `CARD_LOCK_VISIBLE_DEVICES_ENV` 或将其设为空时，所有纳管卡都可参与。子命令仍收到 `CARD_LOCK_ALLOCATED_DEVICES`，已有可见设备变量保持原样，由调用方自行确保命令只使用分到的卡。
 
 ## 在常驻 Apptainer 中运行任务
 

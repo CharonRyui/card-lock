@@ -62,13 +62,13 @@ fn run_requires_exactly_one_device_selector() {
 fn count_and_visibility_are_validated_before_waiting() {
     for (count, visible, expected) in [
         ("0", "3", "--count"),
-        ("1", "", "ASCEND_RT_VISIBLE_DEVICES"),
-        ("1", "3,,5", "ASCEND_RT_VISIBLE_DEVICES"),
+        ("1", "", "TEST_VISIBLE_DEVICES"),
+        ("1", "3,,5", "TEST_VISIBLE_DEVICES"),
         ("1", "3,03", "duplicate card ID"),
     ] {
         let result = Command::new(env!("CARGO_BIN_EXE_card-lock"))
-            .env_remove("CARD_LOCK_VISIBLE_DEVICES_ENV")
-            .env("ASCEND_RT_VISIBLE_DEVICES", visible)
+            .env("CARD_LOCK_VISIBLE_DEVICES_ENV", "TEST_VISIBLE_DEVICES")
+            .env("TEST_VISIBLE_DEVICES", visible)
             .args([
                 "run", "-c", count, "--wait", "-n", "test", "-t", "1m", "--", "true",
             ])
@@ -91,7 +91,6 @@ fn count_validates_the_configured_visibility_variable() {
     ] {
         let result = Command::new(env!("CARGO_BIN_EXE_card-lock"))
             .env("CARD_LOCK_VISIBLE_DEVICES_ENV", variable)
-            .env("ASCEND_RT_VISIBLE_DEVICES", "0")
             .env("CUDA_VISIBLE_DEVICES", "0,,2")
             .args([
                 "run", "-c", "1", "--wait", "-n", "test", "-t", "1m", "--", "true",
