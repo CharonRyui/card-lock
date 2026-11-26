@@ -100,6 +100,10 @@ impl Manager {
         }
     }
 
+    pub(crate) fn uses_unified_hierarchy(&self) -> bool {
+        !self.legacy
+    }
+
     pub(crate) fn prepare(
         &self,
         peer: libc::ucred,

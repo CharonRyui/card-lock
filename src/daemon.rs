@@ -520,6 +520,12 @@ pub(crate) fn run() -> Result<()> {
         manager: Manager::new()?,
         state: Mutex::new(Book::open(directory, devices)?),
     });
+    if broker.manager.uses_unified_hierarchy() {
+        // systemd interprets the <4> prefix as journal priority WARNING.
+        eprintln!(
+            "<4>card-lock daemon: warning: on cgroup v2, moving tasks into a task scope may bypass the original container or cgroup resource limits (CPU, memory, and process count). Do not use card-lock run where those limits must be enforced."
+        );
+    }
     // Journal entries block grants until the background pass verifies them.
     let recovery = Arc::clone(&broker);
     thread::spawn(move || {
