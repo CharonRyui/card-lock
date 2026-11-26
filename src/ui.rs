@@ -45,7 +45,7 @@ pub(crate) fn conflict(conflict: &Conflict) {
         } = conflict
         {
             eprintln!(
-                "npu-lock: requested {requested} NPU cards, but only {available} visible, managed cards are free; command not started"
+                "npu-lock: requested {requested} NPU cards, but only {available} visible, use `ASCEND_RT_VISIBLE_DEVICES=0,1,2...` to set visible cards. Managed cards are free; command not started"
             );
         }
         return;
