@@ -103,10 +103,10 @@ fn parse_devices(cards: &str) -> Result<Vec<u32>> {
         .map(|id| {
             ensure!(
                 !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()),
-                "invalid NPU ID {id:?}"
+                "invalid card ID {id:?}"
             );
             id.parse::<u32>()
-                .with_context(|| format!("invalid NPU ID {id:?}"))
+                .with_context(|| format!("invalid card ID {id:?}"))
         })
         .collect::<Result<Vec<_>>>()?;
     devices.sort_unstable();
@@ -117,11 +117,11 @@ fn parse_devices(cards: &str) -> Result<Vec<u32>> {
 fn validate_devices(devices: &[u32]) -> Result<()> {
     ensure!(
         (1..=MAX_CARDS).contains(&devices.len()),
-        "specify 1 to {MAX_CARDS} NPU IDs"
+        "specify 1 to {MAX_CARDS} card IDs"
     );
     ensure!(
         devices.windows(2).all(|pair| pair[0] < pair[1]),
-        "duplicate NPU ID or unsorted device list"
+        "duplicate card ID or unsorted device list"
     );
     Ok(())
 }

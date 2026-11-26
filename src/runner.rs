@@ -21,7 +21,7 @@ pub(crate) fn run(command: &mut Command, mut tick: impl FnMut()) -> Result<u8> {
         Ok(child) => child,
         Err(error) => {
             eprintln!(
-                "npu-lock: cannot execute {:?}: {error}",
+                "card-lock: cannot execute {:?}: {error}",
                 command.get_program()
             );
             return Ok(if error.kind() == io::ErrorKind::NotFound {

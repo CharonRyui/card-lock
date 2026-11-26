@@ -91,7 +91,7 @@ impl Manager {
         let mut identity = Identity {
             uid: peer.uid,
             gid: peer.gid,
-            unit: format!("npu-lock-{name}.scope"),
+            unit: format!("card-lock-{name}.scope"),
             invocation: String::new(),
             group: String::new(),
         };

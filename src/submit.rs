@@ -34,13 +34,13 @@ pub(crate) fn run(job: &Job, wait: bool) -> Result<u8> {
             }
             if last_warning.is_none_or(|last| last.elapsed() >= Duration::from_secs(5)) {
                 eprintln!(
-                    "npu-lock: warning: cards became unavailable before launch; continuing to wait"
+                    "card-lock: warning: cards became unavailable before launch; continuing to wait"
                 );
                 last_warning = Some(std::time::Instant::now());
             }
         }
         if !announced {
-            eprintln!("npu-lock: waiting for NPU cards (Ctrl+C to cancel)");
+            eprintln!("card-lock: waiting for cards (Ctrl+C to cancel)");
             announced = true;
         }
         thread::sleep(Duration::from_millis(fastrand::u64(850..=1150)));
@@ -179,7 +179,7 @@ fn supervise(job: &Job, parent: &mut UnixStream, wait: bool) -> Result<u8> {
         if let Some(name) = &job.visibility_env {
             command.env(name, &devices);
         }
-        command.env("NPU_LOCK_ALLOCATED_DEVICES", &devices);
+        command.env("CARD_LOCK_ALLOCATED_DEVICES", &devices);
     }
     let mut stopping = false;
     runner::run(&mut command, || {

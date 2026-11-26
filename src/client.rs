@@ -20,22 +20,22 @@ fn connect() -> Result<UnixStream> {
         )
     };
     if fd < 0 {
-        return Err(io::Error::last_os_error()).context("opening npu-lock.socket");
+        return Err(io::Error::last_os_error()).context("opening card-lock.socket");
     }
     // SAFETY: open returned a new descriptor owned by this caller.
     let endpoint = unsafe { File::from_raw_fd(fd) };
     ensure!(
         endpoint.metadata()?.file_type().is_socket(),
-        "npu-lock endpoint is not a socket"
+        "card-lock endpoint is not a socket"
     );
     let stream = UnixStream::connect(format!("/proc/self/fd/{}", endpoint.as_raw_fd()))
-        .context("connecting to npu-lock.socket; check daemon and socket permissions")?;
+        .context("connecting to card-lock.socket; check daemon and socket permissions")?;
     let peer = protocol::credentials(&stream)?;
     if peer.uid != 0 {
         let overflow: u32 = fs::read_to_string("/proc/sys/kernel/overflowuid")?
             .trim()
             .parse()?;
-        ensure!(peer.uid == overflow, "npu-lock peer is not root");
+        ensure!(peer.uid == overflow, "card-lock peer is not root");
         // Root is unmapped in rootless Apptainer. Only accept the endpoint
         // explicitly supplied by the operator as an individual read-only bind.
         let mounts = fs::read_to_string("/proc/self/mountinfo")?;
@@ -53,7 +53,7 @@ fn connect() -> Result<UnixStream> {
                     && fields[4] == protocol::SOCKET
                     && fields[5].split(',').any(|flag| flag == "ro")
             }),
-            "npu-lock peer is not root; bind the host control socket read-only at {}",
+            "card-lock peer is not root; bind the host control socket read-only at {}",
             protocol::SOCKET
         );
     }
@@ -98,7 +98,7 @@ pub(crate) fn acquire(request: &RunRequest) -> Result<Acquisition> {
     ensure!(
         devices.len() == request.selection.required()
             && devices.iter().all(|&id| request.selection.permits(id)),
-        "daemon granted unexpected NPU IDs"
+        "daemon granted unexpected card IDs"
     );
     Ok(Acquisition::Granted { devices, task_id })
 }
@@ -137,7 +137,7 @@ pub(crate) fn purge(devices: Vec<u32>) -> Result<()> {
     // This is only a helpful error; the server independently checks SO_PEERCRED.
     ensure!(
         unsafe { libc::geteuid() } == 0,
-        "purge requires root; use sudo npu-lock purge"
+        "purge requires root; use sudo card-lock purge"
     );
     let stream = connect()?;
     stream.set_read_timeout(Some(Duration::from_secs(300)))?;

@@ -6,7 +6,7 @@ use anyhow::Context;
 
 use crate::protocol::{MAX_CARDS, RunRequest, Selection};
 
-const VISIBILITY_SETTING: &str = "NPU_LOCK_VISIBLE_DEVICES_ENV";
+const VISIBILITY_SETTING: &str = "CARD_LOCK_VISIBLE_DEVICES_ENV";
 const DEFAULT_VISIBILITY: &str = "ASCEND_RT_VISIBLE_DEVICES";
 
 #[derive(Parser)]
@@ -31,14 +31,14 @@ impl Cli {
 pub(crate) enum Action {
     /// Acquire cards and run a command.
     #[command(
-        after_help = "Example: npu-lock run -d/--devices 0,2 -n/--name alice/eval -t/--estimate 2h -- python eval.py"
+        after_help = "Example: card-lock run -d/--devices 0,2 -n/--name alice/eval -t/--estimate 2h -- python eval.py"
     )]
     Run(RunArgs),
     /// Show available, occupied, and blocked cards.
     Status,
     /// Preview and stop registered tasks on selected cards (root only).
     Purge {
-        /// Comma-separated list of host NPU IDs.
+        /// Comma-separated list of host card IDs.
         #[arg(long, value_name = "IDS", value_parser = parse_device_list)]
         devices: DeviceList,
     },
@@ -51,7 +51,7 @@ pub(crate) enum Action {
 #[derive(Args)]
 #[command(group(clap::ArgGroup::new("device-selection").required(true).args(["devices", "count"])))]
 pub(crate) struct RunArgs {
-    /// Comma-separated list of host NPU IDs.
+    /// Comma-separated list of host card IDs.
     #[arg(long, short='d',value_name = "IDS", value_parser = parse_device_list)]
     devices: Option<DeviceList>,
     /// Randomly select this many visible and managed cards.
@@ -60,7 +60,7 @@ pub(crate) struct RunArgs {
         short = 'c',
         value_name = "N",
         value_parser = parse_count,
-        long_help = "Randomly select this many visible and managed cards. NPU_LOCK_VISIBLE_DEVICES_ENV selects the runtime variable (default: ASCEND_RT_VISIBLE_DEVICES; empty: leave visibility unchanged)."
+        long_help = "Randomly select this many visible and managed cards. CARD_LOCK_VISIBLE_DEVICES_ENV selects the runtime variable (default: ASCEND_RT_VISIBLE_DEVICES; empty: leave visibility unchanged)."
     )]
     count: Option<usize>,
     /// Wait until all requested cards can be acquired.
@@ -124,7 +124,7 @@ fn visibility_env() -> anyhow::Result<Option<String>> {
                 | "LISTEN_FDS"
                 | "LISTEN_FDNAMES"
                 | VISIBILITY_SETTING
-                | "NPU_LOCK_ALLOCATED_DEVICES"
+                | "CARD_LOCK_ALLOCATED_DEVICES"
         ),
         "invalid {VISIBILITY_SETTING}: {name} is reserved"
     );
@@ -170,7 +170,7 @@ mod tests {
     #[test]
     fn command_arguments_after_separator_are_forwarded_unchanged() {
         let args = [
-            "npu-lock",
+            "card-lock",
             "run",
             "--devices",
             "2,0",

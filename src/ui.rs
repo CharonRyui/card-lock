@@ -33,7 +33,7 @@ fn paint(value: &str, enabled: bool, style: impl FnOnce(&str) -> ColoredString) 
 pub(crate) fn error(message: &str) {
     eprintln!(
         "{} {message}",
-        paint("npu-lock:", color(&io::stderr()), |s| s.red().bold())
+        paint("card-lock:", color(&io::stderr()), |s| s.red().bold())
     );
 }
 
@@ -45,17 +45,17 @@ pub(crate) fn conflict(conflict: &Conflict, visibility_env: Option<&str>) {
         } = conflict
         {
             eprintln!(
-                "npu-lock: requested {requested} cards, but only {available} are available within the configured selection; command not started"
+                "card-lock: requested {requested} cards, but only {available} are available within the configured selection; command not started"
             );
             if let Some(name) = visibility_env {
                 eprintln!(
-                    "npu-lock: {name} can restrict the selection to a comma-separated list of host card IDs"
+                    "card-lock: {name} can restrict the selection to a comma-separated list of host card IDs"
                 );
             }
         }
         return;
     };
-    let marker = paint(&format!("NPU {}", card.id), color(&io::stderr()), |s| {
+    let marker = paint(&format!("card {}", card.id), color(&io::stderr()), |s| {
         if card.state == State::Blocked {
             s.red().bold()
         } else {
@@ -71,7 +71,7 @@ pub(crate) fn conflict(conflict: &Conflict, visibility_env: Option<&str>) {
         String::new()
     };
     let reason = card.reason.as_deref().unwrap_or("occupied");
-    eprintln!("npu-lock: {marker}: {reason}{details}; command not started");
+    eprintln!("card-lock: {marker}: {reason}{details}; command not started");
 }
 
 fn state_cell(state: State, enabled: bool) -> ColoredString {
@@ -118,7 +118,7 @@ pub(crate) fn status(cards: &[Card]) -> io::Result<()> {
     let mut out = stdout.lock();
     let header = format!(
         "{:<7} {:<STATE_WIDTH$} {:<NAME_WIDTH$} {:<20} {:<10} DETAILS",
-        "NPU", "STATE", "NAME", "STARTED (UTC)", "ESTIMATE"
+        "CARD", "STATE", "NAME", "STARTED (UTC)", "ESTIMATE"
     );
     writeln!(out, "{}", paint(&header, enabled, |s| s.bold()))?;
     writeln!(
@@ -179,7 +179,7 @@ pub(crate) fn preview(tasks: &[Registration]) -> io::Result<()> {
         writeln!(
             out,
             "  {}  {:?}  (uid={}, {})",
-            paint(&format!("NPU {devices:<10}"), enabled, |s| s.yellow()),
+            paint(&format!("card {devices:<10}"), enabled, |s| s.yellow()),
             task.task.name,
             task.identity.uid,
             task.identity.unit

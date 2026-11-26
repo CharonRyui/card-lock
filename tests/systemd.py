@@ -22,7 +22,7 @@ assert os.geteuid() != 0, 'Run the task suite as a regular client, not root'
 def denied_purge():
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(5)
-        sock.connect('/run/npu-lock/control.sock')
+        sock.connect('/run/card-lock/control.sock')
         data = json.dumps({'Purge': [2]}).encode()
         sock.sendall(struct.pack('!I', len(data)) + data)
         buf = sock.makefile('rb')
@@ -65,10 +65,10 @@ def until(predicate, timeout=8):
     raise AssertionError("condition timed out")
 
 
-with tempfile.TemporaryDirectory(prefix="npu-lock-test-") as tmp:
+with tempfile.TemporaryDirectory(prefix="card-lock-test-") as tmp:
     root = pathlib.Path(tmp)
     env = dict(os.environ, TEST_LITERAL="literal $HOME")
-    env.pop("NPU_LOCK_VISIBLE_DEVICES_ENV", None)
+    env.pop("CARD_LOCK_VISIBLE_DEVICES_ENV", None)
 
     def argv(devices, name, estimate, *cmd):
         return [BINARY, "run", "--devices", devices, "--name", name,
@@ -93,7 +93,7 @@ with tempfile.TemporaryDirectory(prefix="npu-lock-test-") as tmp:
         assert timestamp.endswith('Z')
         datetime.datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
         assert '\x1b' not in result.stderr
-        assert 'NPU 2' in result.stderr and 'name="detached"' in result.stderr, result.stderr
+        assert 'card 2' in result.stderr and 'name="detached"' in result.stderr, result.stderr
         assert 'estimate=1s' in result.stderr, result.stderr
         assert not (root / 'unexpected').exists()
 
@@ -208,7 +208,7 @@ with tempfile.TemporaryDirectory(prefix="npu-lock-test-") as tmp:
 
     visible = dict(env, ASCEND_RT_VISIBLE_DEVICES='2,99')
     result = subprocess.run(count_argv(1, '/usr/bin/printenv', 'ASCEND_RT_VISIBLE_DEVICES',
-                                      'NPU_LOCK_ALLOCATED_DEVICES'),
+                                      'CARD_LOCK_ALLOCATED_DEVICES'),
                             env=visible, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0 and result.stdout.splitlines() == ['2', '2'], result
     result = subprocess.run(count_argv(2, '/bin/true', wait=True), env=visible,
@@ -217,16 +217,16 @@ with tempfile.TemporaryDirectory(prefix="npu-lock-test-") as tmp:
     until(lambda: available('0,2'))
     print('PASS: count selects only visible managed cards and reports their host IDs')
 
-    custom = dict(env, NPU_LOCK_VISIBLE_DEVICES_ENV='CUDA_VISIBLE_DEVICES',
+    custom = dict(env, CARD_LOCK_VISIBLE_DEVICES_ENV='CUDA_VISIBLE_DEVICES',
                   ASCEND_RT_VISIBLE_DEVICES='99', CUDA_VISIBLE_DEVICES='2,99')
     result = subprocess.run(count_argv(1, '/usr/bin/printenv', 'CUDA_VISIBLE_DEVICES',
-                                      'NPU_LOCK_ALLOCATED_DEVICES', 'ASCEND_RT_VISIBLE_DEVICES'),
+                                      'CARD_LOCK_ALLOCATED_DEVICES', 'ASCEND_RT_VISIBLE_DEVICES'),
                             env=custom, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0 and result.stdout.splitlines() == ['2', '2', '99'], result
     until(lambda: available('0,2'))
 
-    disabled = dict(env, NPU_LOCK_VISIBLE_DEVICES_ENV='', ASCEND_RT_VISIBLE_DEVICES='not-a-card')
-    result = subprocess.run(count_argv(2, '/usr/bin/printenv', 'NPU_LOCK_ALLOCATED_DEVICES',
+    disabled = dict(env, CARD_LOCK_VISIBLE_DEVICES_ENV='', ASCEND_RT_VISIBLE_DEVICES='not-a-card')
+    result = subprocess.run(count_argv(2, '/usr/bin/printenv', 'CARD_LOCK_ALLOCATED_DEVICES',
                                       'ASCEND_RT_VISIBLE_DEVICES'),
                             env=disabled, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0 and result.stdout.splitlines() == ['0,2', 'not-a-card'], result
@@ -244,14 +244,14 @@ with tempfile.TemporaryDirectory(prefix="npu-lock-test-") as tmp:
         assert available('0'), 'count did not roll back its partial claim'
 
         waiter = subprocess.Popen(count_argv(2, '/bin/sh', '-c',
-            'echo "$ASCEND_RT_VISIBLE_DEVICES $NPU_LOCK_ALLOCATED_DEVICES" >> waited; exit 75',
+            'echo "$ASCEND_RT_VISIBLE_DEVICES $CARD_LOCK_ALLOCATED_DEVICES" >> waited; exit 75',
             wait=True), env=visible, cwd=tmp, stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         canceled_argv = argv('2', 'cancel-test', '1m', '/usr/bin/touch', 'canceled')
         canceled_argv.insert(2, '--wait')
         canceled = subprocess.Popen(canceled_argv, env=env, cwd=tmp, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        notice = 'waiting for NPU cards'
+        notice = 'waiting for cards'
         for pending in (waiter, canceled):
             with selectors.DefaultSelector() as selector:
                 selector.register(pending.stderr, selectors.EVENT_READ)

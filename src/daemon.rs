@@ -21,7 +21,7 @@ use crate::protocol::{
 use crate::registry::Registry;
 use crate::{parse_devices, validate_devices, validate_request};
 
-const DIRECTORY: &str = "/run/npu-lock";
+const DIRECTORY: &str = "/run/card-lock";
 const MAX_CONNECTIONS: usize = 32;
 const REVIEW_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -60,7 +60,7 @@ impl Book {
             Ok((registry, tasks)) => (Some(registry), tasks),
             Err(error) => {
                 eprintln!(
-                    "npu-lock daemon: registry unavailable; all configured cards blocked: {error:#}"
+                    "card-lock daemon: registry unavailable; all configured cards blocked: {error:#}"
                 );
                 (None, Vec::new())
             }
@@ -85,7 +85,7 @@ impl Book {
         for card in devices {
             ensure!(
                 self.devices.binary_search(card).is_ok(),
-                "NPU {card} is not managed by this daemon"
+                "card {card} is not managed by this daemon"
             );
         }
         Ok(())
@@ -106,7 +106,7 @@ impl Book {
                     .collect::<Vec<_>>();
                 ensure!(
                     candidates.len() >= selection.required(),
-                    "--count {} exceeds the {} visible, managed NPU cards",
+                    "--count {} exceeds the {} visible, managed cards",
                     selection.required(),
                     candidates.len()
                 );
@@ -202,7 +202,7 @@ impl Book {
                 .context("registration database unavailable")?,
         );
         if let Err(error) = &result {
-            eprintln!("npu-lock daemon: storage operation failed; blocking all cards: {error:#}");
+            eprintln!("card-lock daemon: storage operation failed; blocking all cards: {error:#}");
             self.registry = None;
         }
         result.context("registry operation failed; see daemon journal")
@@ -362,7 +362,7 @@ impl Broker {
             let Some(task) = row.task else {
                 ensure!(
                     row.state == State::Free,
-                    "NPU {card} has no verifiable registered task; see status"
+                    "card {card} has no verifiable registered task; see status"
                 );
                 continue;
             };
@@ -478,7 +478,7 @@ pub(crate) fn run() -> Result<()> {
     // SAFETY: these calls only read the daemon's IDs.
     ensure!(
         unsafe { libc::geteuid() } == 0,
-        "daemon requires the system npu-lock.socket (root only)"
+        "daemon requires the system card-lock.socket (root only)"
     );
     ensure!(
         std::env::var("LISTEN_PID")
@@ -487,7 +487,7 @@ pub(crate) fn run() -> Result<()> {
             == Some(std::process::id())
             && std::env::var("LISTEN_FDS").as_deref() == Ok("1")
             && std::env::var("LISTEN_FDNAMES").as_deref() == Ok("control"),
-        "start the daemon using npu-lock.socket, not directly"
+        "start the daemon using card-lock.socket, not directly"
     );
     // SAFETY: fcntl checks descriptor validity before it is adopted.
     ensure!(
@@ -509,9 +509,10 @@ pub(crate) fn run() -> Result<()> {
     let directory = PathBuf::from(DIRECTORY);
     locks::check_directory(&directory)?;
     let _singleton = locks::lock(&directory.join("daemon.lock"), true)?
-        .context("another npu-lock daemon is running")?;
+        .context("another card-lock daemon is running")?;
     let devices = parse_devices(
-        &std::env::var("NPU_LOCK_DEVICES").context("set NPU_LOCK_DEVICES in /etc/npu-lock.conf")?,
+        &std::env::var("CARD_LOCK_DEVICES")
+            .context("set CARD_LOCK_DEVICES in /etc/card-lock.conf")?,
     )?;
     let broker = Arc::new(Broker {
         manager: Manager::new()?,
@@ -530,7 +531,7 @@ pub(crate) fn run() -> Result<()> {
         let socket = match socket {
             Ok(socket) => socket,
             Err(error) => {
-                eprintln!("npu-lock daemon: accept: {error}");
+                eprintln!("card-lock daemon: accept: {error}");
                 continue;
             }
         };

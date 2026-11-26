@@ -1,11 +1,11 @@
 [Unit]
-Description=NPU Lock local control socket
+Description=Card Lock local control socket
 
 [Socket]
-ListenStream=/run/npu-lock/control.sock
+ListenStream=/run/card-lock/control.sock
 FileDescriptorName=control
 SocketUser=root
-SocketGroup=npu-lock
+SocketGroup=card-lock
 SocketMode=0660
 DirectoryMode=0755
 RemoveOnStop=yes
