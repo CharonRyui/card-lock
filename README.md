@@ -44,8 +44,8 @@ socket 由 systemd 管理；普通用户不能启动官方 daemon。`/run/card-l
 
 ```bash
 card-lock run --devices 0,2 --name alice/llama-eval --estimate 2h30m -- python eval.py
-CARD_LOCK_VISIBLE_DEVICES_ENV=CUDA_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES=2,3,5 \
-    card-lock run -c 2 --wait -n alice/train -t 4h -- python train.py
+# 使用 --count 启动训练前，请按下文配置可见设备变量。
+card-lock run -c 2 --wait -n alice/train -t 4h -- python train.py
 card-lock run --devices 1 --name interactive-test --estimate 30m -- bash
 card-lock status
 sudo card-lock purge --devices 2
@@ -60,16 +60,22 @@ sudo card-lock purge --devices 2
 
 ## 配置可见设备变量
 
-默认不读取或修改任何运行时的设备可见性。需要联动时，在调用 `card-lock run -c` 的环境中把 `CARD_LOCK_VISIBLE_DEVICES_ENV` 设为运行时变量的**名字**（容器里调用就在容器里设）。例如 NVIDIA 的数字编号与纳管卡号一致时：
+构建时可以用 `CARD_LOCK_DEFAULT_VISIBLE_DEVICES_ENV` 指定 `run -c` 默认联动的运行时变量**名字**。例如 NVIDIA 的数字编号与纳管卡号一致时：
 
 ```bash
-CARD_LOCK_VISIBLE_DEVICES_ENV=CUDA_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES=0,2 \
-    card-lock run -c 1 -n alice/train -t 2h -- python train.py
+CARD_LOCK_DEFAULT_VISIBLE_DEVICES_ENV=CUDA_VISIBLE_DEVICES \
+    cargo zigbuild --release --locked --target aarch64-unknown-linux-musl
+```
+
+昇腾可以改用 `ASCEND_RT_VISIBLE_DEVICES`，前提同样是数字编号一致。`card-lock --help` 和 `card-lock run --help` 都会显示当前二进制的内置默认值。构建后不必再指定变量名，只需按需限定候选卡：
+
+```bash
+CUDA_VISIBLE_DEVICES=0,2 card-lock run -c 1 -n alice/train -t 2h -- python train.py
 ```
 
 `--count` 读取所选变量作为候选列表，再把分配的卡号写回**子命令**的同名变量。该变量未设置时，所有纳管卡都可参与；已设置但为空、不是逗号分隔的数字卡号，或候选总数不足时会报错。UUID、MIG 标识和容器与宿主机卡号之间的转换不在此配置的范围内。AMD 可根据运行时选用 `ROCR_VISIBLE_DEVICES` 等变量，前提同样是编号一致。
 
-不设置 `CARD_LOCK_VISIBLE_DEVICES_ENV` 或将其设为空时，所有纳管卡都可参与。子命令仍收到 `CARD_LOCK_ALLOCATED_DEVICES`，已有可见设备变量保持原样，由调用方自行确保命令只使用分到的卡。
+运行时仍可用 `CARD_LOCK_VISIBLE_DEVICES_ENV` 覆盖内置值（在容器里调用就在容器里设），显式设为空则禁用联动。构建时未指定默认值（或设为空），且运行时没有覆盖，也不联动：所有纳管卡都可参与，子命令仍收到 `CARD_LOCK_ALLOCATED_DEVICES`，已有可见设备变量保持原样，由调用方自行确保命令只使用分到的卡。`run -d` 不受此配置影响。
 
 ## 在常驻 Apptainer 中运行任务
 
@@ -80,7 +86,7 @@ CARD_LOCK_VISIBLE_DEVICES_ENV=CUDA_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES=0,2 \
 --bind /run/card-lock/control.sock:/run/card-lock/control.sock:ro
 ```
 
-然后在同一个容器里运行：
+然后在同一个容器里运行（`run -c` 的可见设备变量按上文配置）：
 
 ```bash
 card-lock status

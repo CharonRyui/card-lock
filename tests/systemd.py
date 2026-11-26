@@ -221,18 +221,17 @@ with tempfile.TemporaryDirectory(prefix="card-lock-test-") as tmp:
     until(lambda: available('0,2'))
     print('PASS: count selects only visible managed cards and reports their host IDs')
 
-    for setting in ({}, {'CARD_LOCK_VISIBLE_DEVICES_ENV': ''}):
-        unchanged = dict(env, TEST_VISIBLE_DEVICES='not-a-card', **setting)
-        expected = dict(unchanged, CARD_LOCK_ALLOCATED_DEVICES='0,2')
-        for key in ('NOTIFY_SOCKET', 'LISTEN_PID', 'LISTEN_FDS', 'LISTEN_FDNAMES'):
-            expected.pop(key, None)
-        result = subprocess.run(count_argv(2, '/usr/bin/env', '-0'),
-                                env=unchanged, capture_output=True, timeout=10)
-        assert result.returncode == 0, result
-        actual = dict(entry.split(b'=', 1) for entry in result.stdout.split(b'\0') if entry)
-        assert actual == {os.fsencode(key): os.fsencode(value) for key, value in expected.items()}
-        until(lambda: available('0,2'))
-    print('PASS: count leaves runtime visibility unchanged by default or when disabled')
+    unchanged = dict(env, TEST_VISIBLE_DEVICES='not-a-card', CARD_LOCK_VISIBLE_DEVICES_ENV='')
+    expected = dict(unchanged, CARD_LOCK_ALLOCATED_DEVICES='0,2')
+    for key in ('NOTIFY_SOCKET', 'LISTEN_PID', 'LISTEN_FDS', 'LISTEN_FDNAMES'):
+        expected.pop(key, None)
+    result = subprocess.run(count_argv(2, '/usr/bin/env', '-0'),
+                            env=unchanged, capture_output=True, timeout=10)
+    assert result.returncode == 0, result
+    actual = dict(entry.split(b'=', 1) for entry in result.stdout.split(b'\0') if entry)
+    assert actual == {os.fsencode(key): os.fsencode(value) for key, value in expected.items()}
+    until(lambda: available('0,2'))
+    print('PASS: count leaves runtime visibility unchanged when explicitly disabled')
 
     child = start_worker()
     waiter = canceled = None

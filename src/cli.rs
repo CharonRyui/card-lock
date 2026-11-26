@@ -7,9 +7,23 @@ use anyhow::Context;
 use crate::protocol::{MAX_CARDS, RunRequest, Selection};
 
 const VISIBILITY_SETTING: &str = "CARD_LOCK_VISIBLE_DEVICES_ENV";
+const DEFAULT_VISIBILITY_ENV: Option<&str> =
+    match option_env!("CARD_LOCK_DEFAULT_VISIBLE_DEVICES_ENV") {
+        Some(name) if !name.is_empty() => Some(name),
+        _ => None,
+    };
+
+const _: () = {
+    if let Some(name) = DEFAULT_VISIBILITY_ENV {
+        assert!(
+            visibility_name_error(name).is_none(),
+            "CARD_LOCK_DEFAULT_VISIBLE_DEVICES_ENV must be a valid, non-reserved environment variable name"
+        );
+    }
+};
 
 #[derive(Parser)]
-#[command(version, about = "Cooperative locking for accelerator cards")]
+#[command(version, about = "Cooperative locking for accelerator cards", after_help = visibility_help())]
 pub(crate) struct Cli {
     #[command(subcommand)]
     pub(crate) command: Action,
@@ -29,9 +43,7 @@ impl Cli {
 #[derive(Subcommand)]
 pub(crate) enum Action {
     /// Acquire cards and run a command.
-    #[command(
-        after_help = "Example: card-lock run -d/--devices 0,2 -n/--name alice/eval -t/--estimate 2h -- python eval.py"
-    )]
+    #[command(after_help = run_help())]
     Run(RunArgs),
     /// Show available, occupied, and blocked cards.
     Status,
@@ -59,7 +71,7 @@ pub(crate) struct RunArgs {
         short = 'c',
         value_name = "N",
         value_parser = parse_count,
-        long_help = "Randomly select this many visible and managed cards. CARD_LOCK_VISIBLE_DEVICES_ENV selects the runtime variable (unset or empty: leave visibility unchanged)."
+        long_help = "Randomly select this many visible and managed cards. When visibility is enabled, use the selected environment variable to filter candidates and set it to the allocated card IDs for the child command."
     )]
     count: Option<usize>,
     /// Wait until all requested cards can be acquired.
@@ -97,9 +109,48 @@ fn parse_count(value: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("--count must be between 1 and {MAX_CARDS}"))
 }
 
+fn visibility_help() -> String {
+    let default = DEFAULT_VISIBILITY_ENV.unwrap_or("disabled");
+    format!(
+        "Built-in visibility variable for run --count: {default}.\nOverride with {VISIBILITY_SETTING} at runtime (empty to disable)."
+    )
+}
+
+fn run_help() -> String {
+    format!(
+        "Example: card-lock run -d 0,2 -n alice/eval -t 2h -- python eval.py\n\n{}",
+        visibility_help()
+    )
+}
+
+const fn visibility_name_error(name: &str) -> Option<&'static str> {
+    let [first, rest @ ..] = name.as_bytes() else {
+        return Some("expected an environment variable name");
+    };
+    if !first.is_ascii_alphabetic() && *first != b'_' {
+        return Some("expected an environment variable name");
+    }
+    let mut i = 0;
+    while i < rest.len() {
+        if !rest[i].is_ascii_alphanumeric() && rest[i] != b'_' {
+            return Some("expected an environment variable name");
+        }
+        i += 1;
+    }
+    match name.as_bytes() {
+        b"NOTIFY_SOCKET"
+        | b"LISTEN_PID"
+        | b"LISTEN_FDS"
+        | b"LISTEN_FDNAMES"
+        | b"CARD_LOCK_VISIBLE_DEVICES_ENV"
+        | b"CARD_LOCK_ALLOCATED_DEVICES" => Some("reserved variable name"),
+        _ => None,
+    }
+}
+
 fn visibility_env() -> anyhow::Result<Option<String>> {
     let Some(name) = std::env::var_os(VISIBILITY_SETTING) else {
-        return Ok(None);
+        return Ok(DEFAULT_VISIBILITY_ENV.map(str::to_owned));
     };
     let name = name
         .to_str()
@@ -107,26 +158,9 @@ fn visibility_env() -> anyhow::Result<Option<String>> {
     if name.is_empty() {
         return Ok(None);
     }
-    let mut bytes = name.bytes();
-    anyhow::ensure!(
-        bytes
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-        "invalid {VISIBILITY_SETTING}: expected an environment variable name"
-    );
-    anyhow::ensure!(
-        !matches!(
-            name,
-            "NOTIFY_SOCKET"
-                | "LISTEN_PID"
-                | "LISTEN_FDS"
-                | "LISTEN_FDNAMES"
-                | VISIBILITY_SETTING
-                | "CARD_LOCK_ALLOCATED_DEVICES"
-        ),
-        "invalid {VISIBILITY_SETTING}: {name} is reserved"
-    );
+    if let Some(error) = visibility_name_error(name) {
+        anyhow::bail!("invalid {VISIBILITY_SETTING}: {error} ({name})");
+    }
     Ok(Some(name.into()))
 }
 
