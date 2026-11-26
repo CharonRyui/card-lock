@@ -114,6 +114,14 @@ fn parse_devices(cards: &str) -> Result<Vec<u32>> {
     Ok(devices)
 }
 
+fn format_devices(devices: &[u32]) -> String {
+    devices
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 fn validate_devices(devices: &[u32]) -> Result<()> {
     ensure!(
         (1..=MAX_CARDS).contains(&devices.len()),

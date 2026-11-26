@@ -3,7 +3,7 @@ use std::os::unix::net::UnixStream;
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 
@@ -18,30 +18,43 @@ pub(crate) fn run(job: &Job, wait: bool) -> Result<u8> {
         // SAFETY: the handler performs only a lock-free atomic store.
         unsafe { signal_hook_registry::register(signal, move || SIGNAL.store(signal, Relaxed))? };
     }
-    let mut announced = false;
-    let mut last_warning: Option<std::time::Instant> = None;
+    if !wait {
+        if let Some(code) = interrupted() {
+            return Ok(code);
+        }
+        return attempt(job, false).map(|(code, _)| code);
+    }
+    let mut last_wait = String::new();
+    let mut last_warning: Option<Instant> = None;
     loop {
         if let Some(code) = interrupted() {
             return Ok(code);
         }
-        if !wait || client::available(&job.request.selection)? {
-            if let Some(code) = interrupted() {
-                return Ok(code);
+        let conflict = client::check(&job.request.selection)?;
+        if let Some(code) = interrupted() {
+            return Ok(code);
+        }
+        if let Some(conflict) = conflict {
+            let reason = ui::wait_reason(&conflict);
+            if reason != last_wait {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "card-lock: waiting for cards: {reason} (Ctrl+C to cancel)"
+                );
+                last_wait = reason;
             }
-            let (code, contended) = attempt(job, wait)?;
-            if !wait || !contended {
+        } else {
+            let (code, contended) = attempt(job, true)?;
+            if !contended {
                 return Ok(code);
             }
             if last_warning.is_none_or(|last| last.elapsed() >= Duration::from_secs(5)) {
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr().lock(),
                     "card-lock: warning: cards became unavailable before launch; continuing to wait"
                 );
-                last_warning = Some(std::time::Instant::now());
+                last_warning = Some(Instant::now());
             }
-        }
-        if !announced {
-            eprintln!("card-lock: waiting for cards (Ctrl+C to cancel)");
-            announced = true;
         }
         thread::sleep(Duration::from_millis(fastrand::u64(850..=1150)));
     }
@@ -170,16 +183,19 @@ fn supervise(job: &Job, parent: &mut UnixStream, wait: bool) -> Result<u8> {
     ] {
         command.env_remove(key);
     }
+    let devices = crate::format_devices(&devices);
     if matches!(job.request.selection, Selection::Count { .. }) {
-        let devices = devices
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
         if let Some(name) = &job.visibility_env {
             command.env(name, &devices);
         }
         command.env("CARD_LOCK_ALLOCATED_DEVICES", &devices);
+    }
+    if wait {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "card-lock: starting task {:?} on cards {devices}",
+            job.request.name
+        );
     }
     let mut stopping = false;
     runner::run(&mut command, || {

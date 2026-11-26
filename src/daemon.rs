@@ -114,35 +114,63 @@ impl Book {
                 candidates
             }
         };
-        ensure!(
-            self.registry.is_some(),
-            "registration database unavailable; see daemon journal"
-        );
         let mut files = Vec::new();
         for id in candidates {
-            // A registered task may still own its cgroup even if the kernel lock is free.
-            if !self
-                .tasks
-                .iter()
-                .any(|task| task.task.devices.contains(&id))
-            {
-                if let Some(file) = locks::lock(&card_path(&self.directory, id), false)? {
-                    files.push((id, file));
-                    if files.len() == selection.required() {
-                        files.sort_unstable_by_key(|&(id, _)| id);
-                        return Ok(Ok(files));
-                    }
-                    continue;
+            if let Some(file) = self.try_card(id)? {
+                files.push((id, file));
+                if files.len() == selection.required() {
+                    files.sort_unstable_by_key(|&(id, _)| id);
+                    return Ok(Ok(files));
                 }
+                continue;
             }
             if matches!(selection, Selection::Devices(_)) {
-                return Ok(Err(Conflict::Device(self.card(id))));
+                return Ok(Err(Conflict::Device {
+                    card: Box::new(self.card(id)),
+                    unavailable: Vec::new(),
+                }));
             }
         }
         Ok(Err(Conflict::Count {
             requested: selection.required(),
             available: files.len(),
         }))
+    }
+
+    fn try_card(&self, id: u32) -> Result<Option<File>> {
+        ensure!(
+            self.registry.is_some(),
+            "registration database unavailable; see daemon journal"
+        );
+        // A registered task may still own its cgroup even if the kernel lock is free.
+        if self
+            .tasks
+            .iter()
+            .any(|task| task.task.devices.contains(&id))
+        {
+            return Ok(None);
+        }
+        locks::lock(&card_path(&self.directory, id), false)
+    }
+
+    fn check(&self, selection: &Selection) -> Result<Option<Conflict>> {
+        selection.validate()?;
+        match selection {
+            Selection::Devices(devices) => {
+                self.ensure_devices(devices)?;
+                let mut unavailable = Vec::new();
+                for &id in devices {
+                    if self.try_card(id)?.is_none() {
+                        unavailable.push(id);
+                    }
+                }
+                Ok(unavailable.first().copied().map(|id| Conflict::Device {
+                    card: Box::new(self.card(id)),
+                    unavailable,
+                }))
+            }
+            Selection::Count { .. } => Ok(self.try_cards(selection)?.err()),
+        }
     }
 
     fn card(&self, id: u32) -> Card {
@@ -450,10 +478,9 @@ impl Broker {
                 protocol::write(socket, &Reply::Stopping)
             }
             Request::Check(selection) => {
-                selection.validate()?;
-                let reply = match self.state.lock().unwrap().try_cards(&selection)? {
-                    Ok(_) => Reply::Available,
-                    Err(conflict) => Reply::Unavailable(conflict),
+                let reply = match self.state.lock().unwrap().check(&selection)? {
+                    None => Reply::Available,
+                    Some(conflict) => Reply::Unavailable(conflict),
                 };
                 protocol::write(socket, &reply)
             }
@@ -583,5 +610,34 @@ fn is_listening(listener: &UnixListener) -> std::io::Result<bool> {
         Ok(value != 0)
     } else {
         Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_reports_all_unavailable_requested_devices() {
+        let directory = tempfile::tempdir().unwrap();
+        let book = Book::open(directory.path().to_owned(), vec![0, 2, 4]).unwrap();
+        let hold = |id| {
+            locks::lock(&card_path(directory.path(), id), false)
+                .unwrap()
+                .unwrap()
+        };
+        let (first, second) = (hold(0), hold(4));
+        let requested = Selection::Devices(vec![0, 2, 4]);
+        assert!(
+            matches!(book.check(&requested).unwrap(), Some(Conflict::Device { unavailable, .. }) if unavailable == [0, 4])
+        );
+        drop(first);
+        assert!(
+            matches!(book.check(&requested).unwrap(), Some(Conflict::Device { unavailable, .. }) if unavailable == [4])
+        );
+        drop(second);
+        assert!(book.check(&requested).unwrap().is_none());
+        // A successful check does not reserve any of the cards.
+        let _locks = [hold(0), hold(2), hold(4)];
     }
 }

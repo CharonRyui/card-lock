@@ -212,9 +212,10 @@ with tempfile.TemporaryDirectory(prefix="card-lock-test-") as tmp:
     visible = dict(env, CARD_LOCK_VISIBLE_DEVICES_ENV='TEST_VISIBLE_DEVICES',
                    TEST_VISIBLE_DEVICES='2,99')
     result = subprocess.run(count_argv(1, '/usr/bin/printenv', 'TEST_VISIBLE_DEVICES',
-                                      'CARD_LOCK_ALLOCATED_DEVICES'),
+                                      'CARD_LOCK_ALLOCATED_DEVICES', wait=True),
                             env=visible, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0 and result.stdout.splitlines() == ['2', '2'], result
+    assert result.stderr.splitlines() == ['card-lock: starting task "count-test" on cards 2'], result
     result = subprocess.run(count_argv(2, '/bin/true', wait=True), env=visible,
                             capture_output=True, text=True, timeout=10)
     assert result.returncode == 125 and 'exceeds' in result.stderr, result
@@ -252,12 +253,13 @@ with tempfile.TemporaryDirectory(prefix="card-lock-test-") as tmp:
         canceled_argv.insert(2, '--wait')
         canceled = subprocess.Popen(canceled_argv, env=env, cwd=tmp, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        notice = 'waiting for cards'
-        for pending in (waiter, canceled):
+        for pending, reason in [(waiter, 'need 1 more card (1/2 available)'),
+                                (canceled, 'unavailable cards: 2')]:
             with selectors.DefaultSelector() as selector:
                 selector.register(pending.stderr, selectors.EVENT_READ)
                 assert selector.select(timeout=5), 'waiter did not report waiting'
-                assert notice in pending.stderr.readline()
+                line = pending.stderr.readline()
+                assert f'waiting for cards: {reason} (Ctrl+C to cancel)' in line, line
             assert pending.poll() is None
         assert available('0'), 'waiting reserved a free card'
         assert not (root / 'waited').exists()
@@ -268,6 +270,8 @@ with tempfile.TemporaryDirectory(prefix="card-lock-test-") as tmp:
         (root / 'finish').touch()
         assert child.wait(timeout=10) == 137
         assert waiter.wait(timeout=12) == 75, 'command exit 75 was mistaken for contention'
+        notes = waiter.stderr.read().splitlines()
+        assert notes == ['card-lock: starting task "count-test" on cards 0,2'], notes
         assert (root / 'waited').read_text().splitlines() == ['0,2 0,2']
         assert not (root / 'canceled').exists()
         until(lambda: available('0,2'))

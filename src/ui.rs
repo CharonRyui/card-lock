@@ -37,8 +37,29 @@ pub(crate) fn error(message: &str) {
     );
 }
 
+pub(crate) fn wait_reason(conflict: &Conflict) -> String {
+    match conflict {
+        Conflict::Device { card, unavailable } => {
+            let ids = if unavailable.is_empty() {
+                std::slice::from_ref(&card.id)
+            } else {
+                unavailable
+            };
+            format!("unavailable cards: {}", crate::format_devices(ids))
+        }
+        Conflict::Count {
+            requested,
+            available,
+        } => {
+            let missing = requested.saturating_sub(*available);
+            let label = if missing == 1 { "card" } else { "cards" };
+            format!("need {missing} more {label} ({available}/{requested} available)")
+        }
+    }
+}
+
 pub(crate) fn conflict(conflict: &Conflict, visibility_env: Option<&str>) {
-    let Conflict::Device(card) = conflict else {
+    let Conflict::Device { card, .. } = conflict else {
         if let Conflict::Count {
             requested,
             available,

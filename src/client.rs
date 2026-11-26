@@ -113,12 +113,12 @@ pub(crate) fn stop(task_id: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn available(selection: &Selection) -> Result<bool> {
+pub(crate) fn check(selection: &Selection) -> Result<Option<Conflict>> {
     let stream = connect()?;
     protocol::write(&stream, &Request::Check(selection.clone()))?;
     match reply(&stream)? {
-        Reply::Available => Ok(true),
-        Reply::Unavailable(_) => Ok(false),
+        Reply::Available => Ok(None),
+        Reply::Unavailable(conflict) => Ok(Some(conflict)),
         _ => bail!("invalid availability response"),
     }
 }

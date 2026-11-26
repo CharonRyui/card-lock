@@ -111,8 +111,17 @@ pub(crate) struct Card {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Conflict {
-    Device(Card),
-    Count { requested: usize, available: usize },
+    Device {
+        #[serde(flatten)]
+        card: Box<Card>,
+        // Older daemons only report the first conflict.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unavailable: Vec<u32>,
+    },
+    Count {
+        requested: usize,
+        available: usize,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -387,6 +396,34 @@ pub(crate) fn receive_fds(socket: &UnixStream, count: usize) -> Result<Vec<File>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_conflicts_can_be_read_by_old_and_new_clients() {
+        #[derive(Deserialize)]
+        enum OldConflict {
+            Device(Card),
+        }
+
+        let old_message = r#"{"Device":{"id":0,"state":"Blocked","task":null,"reason":null}}"#;
+        let Conflict::Device { card, unavailable } = serde_json::from_str(old_message).unwrap()
+        else {
+            panic!("expected a device conflict");
+        };
+        assert_eq!(card.id, 0);
+        assert!(unavailable.is_empty());
+
+        let new_message = serde_json::to_string(&Conflict::Device {
+            card,
+            unavailable: vec![0, 2],
+        })
+        .unwrap();
+        let OldConflict::Device(card) = serde_json::from_str(&new_message).unwrap();
+        assert_eq!(card.id, 0);
+        assert!(matches!(
+            serde_json::from_str(&new_message).unwrap(),
+            Conflict::Device { unavailable, .. } if unavailable == [0, 2]
+        ));
+    }
 
     #[test]
     fn a_transferred_descriptor_preserves_the_kernel_lock_until_last_close() {
