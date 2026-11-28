@@ -1,10 +1,10 @@
 # card-lock
 
-加速卡的单机协作锁，不依赖特定厂商的驱动或设备节点。同一个 Rust 二进制提供 `run`、`status` 和管理员 `purge`；systemd 按需启动 root daemon。客户端在当前环境中启动命令；宿主机 daemon 管理分卡和独立任务 scope（用于追踪和清理进程），**不执行用户命令**。这是协作锁，不限制系统级设备访问权限；`FREE` 表示锁可分配，不代表卡上一定没有进程。
+加速卡的单机协作锁，不依赖特定厂商的驱动或设备节点。同一个 Rust 二进制提供 `run`、`status` 和管理员 `purge`；systemd 按需启动 root daemon。客户端在当前环境中启动命令；宿主机 daemon 管理分卡和独立任务 cgroup（用于追踪和清理进程），**不执行用户命令**。这是协作锁，不限制系统级设备访问权限；`FREE` 表示锁可分配，不代表卡上一定没有进程。
 
 ## 部署
 
-目标机需要 Linux、systemd **249+**（不依赖 `ExitType=cgroup`）和可用的 systemd 用户管理器。cgroup v1 要求目标系统仍启用 legacy 层级；上游 systemd 258 已移除 cgroup v1 支持。先检查 `systemctl --version`，并在目标机验收。
+目标机需要 Linux、systemd **249+**（不依赖 `ExitType=cgroup`）。仅 cgroup v1 的新任务需要可用的 systemd 用户管理器。cgroup v1 要求目标系统仍启用 legacy 层级；上游 systemd 258 已移除 cgroup v1 支持。先检查 `systemctl --version`，并在目标机验收。
 
 ARM64 构建机需要 Rust 1.85+、Zig 和 `cargo-zigbuild`。直接从 Cargo 交叉编译，生成静态链接的 Linux ARM64 二进制：
 
@@ -54,8 +54,8 @@ sudo card-lock purge --devices 2
 - **`run`**：`--devices/-d IDS` 和 `--count/-c N` 必须二选一。两种方式都一次性拿齐锁才执行，并在执行前向 stderr 输出 `[STARTING]` 和实际分配的宿主机卡号。不加 `--wait` 时，卡暂不可用返回 `75`。任务名称和正的预计时长必填；时长仅展示，不限制运行。任务以提交账号执行，保留工作目录、参数和环境（`--count` 的设备环境除外）。工具自身错误通常返回 `125`；正常执行透传命令退出码。
 - **`--devices` / `--count`**：`--devices` 按宿主机卡号锁卡，不修改设备环境变量。`--count` 从可见且纳管的空闲卡中随机选 N 张，并以 `CARD_LOCK_ALLOCATED_DEVICES` 告知命令分配结果（升序、逗号分隔的宿主机卡号）。可见设备的读取和设置见下文。
 - **`--wait`**：两种选卡方式都可以不限时等待。首次等待和缺卡情况变化时向 stderr 输出提示：`--count` 显示还差几张卡，`--devices` 列出暂不可用的宿主机卡号。提交时如果被抢先，限频输出重试提示后继续等。等待、重试和启动提示在交互终端用颜色区分状态，重定向 stderr、设置 `NO_COLOR` 或使用 `TERM=dumb` 时为纯文本。不排队、不预留卡，也不保证先到先得。等卡时可用 `Ctrl+C` 或断开 SSH 取消，已准许启动的任务沿用原生命周期。客户端连到旧版 daemon 时，`--devices` 只能显示第一张不可用的卡。配置或 daemon 错误不重试，用户命令返回 `75` 也不会被重跑。
-- **生命周期**：每次运行的内部监督进程留在任务 cgroup 中，等训练命令及其后代（包括普通 detach 的 worker）都退出。daemon 持锁并持久化登记。监督进程被强杀时，仍在 scope 中的后代继续占卡，直到整个 scope 退出或由管理员清退。SSH 断开、CLI 收到 `SIGHUP` 或被 `SIGKILL` 时，`card-lock` 不会主动停止任务；如果仍有 worker，继续占卡。对 CLI 发 `SIGTERM` 可请求停止整个任务；交互模式下 `Ctrl+C` 会由终端发给前台命令。不覆盖自己移出 cgroup 或交给另一个服务的进程。
-- **`status`**：显示每张纳管卡的 `FREE`、`BUSY` 或 `BLOCKED`，以及任务名、UTC 开始时间、预计时长，能定位时显示 UID、systemd scope 名和停发原因。重定向或设置 `NO_COLOR` 时不输出颜色。
+- **生命周期**：每次运行的内部监督进程留在任务 cgroup 中，等训练命令及其后代（包括普通 detach 的 worker）都退出。daemon 持锁并持久化登记。监督进程被强杀时，仍在任务组中的后代继续占卡，直到整组变空或由管理员清退。SSH 断开、CLI 收到 `SIGHUP` 或被 `SIGKILL` 时，`card-lock` 不会主动停止任务；如果仍有 worker，继续占卡。对 CLI 发 `SIGTERM` 可请求停止整个任务；交互模式下 `Ctrl+C` 会由终端发给前台命令。不覆盖自己移出 cgroup 或交给另一个服务的进程。
+- **`status`**：显示每张纳管卡的 `FREE`、`BUSY` 或 `BLOCKED`，以及任务名、UTC 开始时间、预计时长，能定位时显示 UID、任务组名和停发原因。重定向或设置 `NO_COLOR` 时不输出颜色。
 - **`purge`**：只接受 root 客户端，必须在终端预览并输入 `yes`（预览最多有效 60 秒）。选择多卡任务中的任一卡，会预览并请求停止整个任务。预览失效时重新查询，不按卡号去停止后来者；绝不处理未登记的进程，也不强制解锁。停止请求发出后，用 `status` 等待卡恢复。
 
 ## 配置可见设备变量
@@ -93,9 +93,11 @@ card-lock status
 card-lock run -c 2 --wait -n alice/train -t 4h -- python train.py
 ```
 
-不需要命名实例、预建 cgroup、挂载 `/run/user/<UID>`，也不要求二进制在容器内外同路径。宿主机需要为提交账号运行 systemd 用户管理器；容器进程必须能访问控制 socket。rootless 容器里宿主机 UID 0 可能显示为溢出 UID，此时客户端信任**单独只读挂载的官方 socket**，请不要替换成其他来源。重启 `card-lock.socket` 或替换二进制可能使旧容器的文件挂载指向旧 inode；升级后请重新挂载或重启容器。
+不需要命名实例、预建 cgroup、挂载 `/run/user/<UID>`，也不要求二进制在容器内外同路径。仅 v1 任务要求宿主机为提交账号运行 systemd 用户管理器；容器进程必须能访问控制 socket。rootless 容器里宿主机 UID 0 可能显示为溢出 UID，此时客户端信任**单独只读挂载的官方 socket**，请不要替换成其他来源。重启 `card-lock.socket` 或替换二进制可能使旧容器的文件挂载指向旧 inode；升级后请重新挂载或重启容器。
 
-cgroup v2 上，若内核支持 `SO_PEERPIDFD`（上游 Linux 6.5 起），daemon 会请宿主机的 systemd 用户管理器把监督进程加入任务 scope。宿主机的 systemd 允许这次迁移时，容器按原方式启动即可，不用套 `systemd-run`。前台 CLI 和容器本身不搬组；任务进程及后代使用任务 scope 的资源约束，不保证继承来源组的限制。若内核没有这个接口，则沿用自行入组。如果宿主机不允许跨组迁移，可从宿主机用 `systemd-run --user --scope -- apptainer run …` 启动容器，让来源和任务 scope 都位于用户管理器的子树内。
+cgroup v2 上，宿主机 daemon 在监督进程的原组下面创建任务子组。前台 CLI 不搬组，任务及后代继续共享原组的 CPU、内存等限额。容器不需要 cgroup 写权限或提权。宿主机须允许 daemon 在原组建组、迁移成员，并按内核文件句柄重新打开任务组（用于重启恢复和清退）。失败不会回退到容器外的 scope。新版 daemon 可用 `SO_PEERPIDFD` 识别监督进程；缺少它时使用 `pidfd_open` 和带发送者凭据的握手，此时须同步更新客户端。v2 清退使用 `cgroup.kill`（上游 Linux 5.14 起），直接终止整棵任务子树；没有此接口时清退会明确报错，不按数字 PID 杀进程。
+
+写入 `cgroup.procs` 只能使用数字 PID；监督进程恰在写前退出时仍有误迁其他进程的窗口。若入组核验失败，训练不放行、释放本次预留锁，journal 记录 warning；不自动搬回或杀进程。非空异常组不参与 purge，等组变空才尝试删除。若被误迁者原属另一容器，其实际限额和后续由哪个容器清理都可能改变。
 
 ## 恢复与验收
 

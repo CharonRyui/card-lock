@@ -1,4 +1,6 @@
+use crate::cgroup;
 use std::fs;
+use std::io::Write;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
@@ -31,14 +33,18 @@ pub(crate) struct Scope {
 impl Scope {
     pub(crate) fn attachment(&self) -> Option<&fs::File> {
         match &self.member {
-            ScopeMember::Joined(_) => None,
+            ScopeMember::Native { .. } => None,
             ScopeMember::Pending { attachment, .. } => Some(attachment),
         }
     }
 }
 
 enum ScopeMember {
-    Joined(protocol::PeerProcess),
+    Native {
+        supervisor: protocol::PeerProcess,
+        source: String,
+        group: cgroup::Group,
+    },
     Pending {
         pid: libc::pid_t,
         attachment: fs::File,
@@ -100,10 +106,6 @@ impl Manager {
         }
     }
 
-    pub(crate) fn uses_unified_hierarchy(&self) -> bool {
-        !self.legacy
-    }
-
     pub(crate) fn prepare(
         &self,
         peer: libc::ucred,
@@ -120,24 +122,37 @@ impl Manager {
             unit: format!("card-lock-{name}.scope"),
             invocation: String::new(),
             group: String::new(),
+            native: None,
         };
-        let supervisor = if self.legacy {
-            None
-        } else {
-            protocol::PeerProcess::open(socket, peer).context("obtaining task supervisor handle")?
-        };
-        if let Some(supervisor) = supervisor {
-            self.start_scope(&identity, &supervisor)?;
-            self.await_scope(&mut identity, || {
-                self.read_group(&supervisor.read("cgroup")?)
-            })?;
+        if !self.legacy {
+            let supervisor = match protocol::PeerProcess::open(socket, peer)? {
+                Some(process) => process,
+                None => protocol::PeerProcess::challenged(socket, peer)?,
+            };
+            supervisor.verify()?;
+            let source = self.read_group(&supervisor.read("cgroup")?)?;
+            let parent = if source == "/" {
+                self.mount.clone()
+            } else {
+                self.group_path(&source)?
+            };
+            identity.unit = format!("card-lock-{name}");
+            identity.group = format!("{}/{}", source.trim_end_matches('/'), identity.unit);
+            identity.invocation = fs::read_to_string("/proc/sys/kernel/random/uuid")?
+                .trim()
+                .replace('-', "");
+            let group = cgroup::Group::create(&self.mount, &parent, &identity.unit)?;
+            identity.native = Some(group.handle.clone());
             return Ok(Scope {
                 identity,
-                member: ScopeMember::Joined(supervisor),
+                member: ScopeMember::Native {
+                    supervisor,
+                    source,
+                    group,
+                },
             });
         }
 
-        // On v1 or kernels without SO_PEERPIDFD, keep the self-attach path.
         let anchor = Anchor(
             self.user_command(&identity, Command::new("/usr/bin/systemd-run"))
                 .args([
@@ -165,39 +180,27 @@ impl Manager {
         })
     }
 
-    fn start_scope(&self, identity: &Identity, supervisor: &protocol::PeerProcess) -> Result<()> {
-        // PIDs is the portable systemd interface, not a pidfd operation.
-        // Call only the submitter's user manager. If it asks PID 1 for help,
-        // systemd checks ownership; do not perform a privileged PID write here.
-        supervisor.verify()?;
-        let output = self
-            .command(identity, "/usr/bin/busctl")
-            .args([
-                "--user",
-                "call",
-                "org.freedesktop.systemd1",
-                "/org/freedesktop/systemd1",
-                "org.freedesktop.systemd1.Manager",
-                "StartTransientUnit",
-                "ssa(sv)a(sa(sv))",
-                &identity.unit,
-                "fail",
-                "2",
-                "PIDs",
-                "au",
-                "1",
-                &supervisor.pid().to_string(),
-                "TimeoutStopUSec",
-                "t",
-                "15000000",
-                "0",
-            ])
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "systemd could not start the task scope: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+    pub(crate) fn attach_native(&self, scope: &Scope) -> Result<()> {
+        if let ScopeMember::Native {
+            supervisor,
+            source,
+            group,
+        } = &scope.member
+        {
+            let mut procs = group.procs()?;
+            supervisor.verify()?;
+            ensure!(
+                self.read_group(&supervisor.read("cgroup")?)? == *source,
+                "supervisor source cgroup changed"
+            );
+            // The kernel takes a numeric PID, not a pidfd. Never retry this
+            // write on another PID or attempt to kill/move a failed attachment.
+            let pid = supervisor.pid().to_string();
+            ensure!(
+                procs.write(pid.as_bytes())? == pid.len(),
+                "incomplete cgroup migration"
+            );
+        }
         Ok(())
     }
 
@@ -265,7 +268,7 @@ impl Manager {
             "task scope changed before launch"
         );
         let group = match &scope.member {
-            ScopeMember::Joined(supervisor) => {
+            ScopeMember::Native { supervisor, .. } => {
                 supervisor.verify()?;
                 self.read_group(&supervisor.read("cgroup")?)?
             }
@@ -283,22 +286,45 @@ impl Manager {
     }
 
     fn read_group(&self, groups: &str) -> Result<String> {
+        if !self.legacy {
+            // A malformed or ambiguous proc entry is not a source of authority
+            // for creating a subgroup. In particular don't truncate at a newline.
+            let mut unified = None;
+            for line in groups.split_terminator('\n') {
+                let (id, rest) = line
+                    .split_once(':')
+                    .context("malformed /proc cgroup entry")?;
+                let (controllers, path) = rest
+                    .split_once(':')
+                    .context("malformed /proc cgroup entry")?;
+                ensure!(
+                    id.parse::<u32>().is_ok()
+                        && path.starts_with('/')
+                        && !path.contains(char::is_control),
+                    "invalid /proc cgroup entry"
+                );
+                if controllers.is_empty() {
+                    ensure!(
+                        id == "0" && unified.replace(path).is_none(),
+                        "ambiguous cgroup v2 entry"
+                    );
+                }
+            }
+            return Ok(unified.context("process has no cgroup v2 entry")?.into());
+        }
         groups
             .lines()
             .filter_map(|line| line.split_once(':'))
             .filter_map(|(_, rest)| rest.split_once(':'))
-            .find(|(controller, _)| {
-                if self.legacy {
-                    controller.split(',').any(|c| c == "name=systemd")
-                } else {
-                    controller.is_empty()
-                }
-            })
+            .find(|(controller, _)| controller.split(',').any(|c| c == "name=systemd"))
             .map(|(_, path)| path.to_owned())
             .context("process has no systemd cgroup")
     }
 
     pub(crate) fn observe(&self, identity: &Identity) -> Observation {
+        if let Some(handle) = &identity.native {
+            return cgroup::observe(&self.mount, handle);
+        }
         let populated = self.populated_path(&identity.group);
         let info = match self.show(identity) {
             Ok(info) => info,
@@ -339,7 +365,14 @@ impl Manager {
         Observation::Unknown("systemd invocation or cgroup could not be verified")
     }
 
+    pub(crate) fn reap(&self, identity: &Identity) -> Result<bool> {
+        cgroup::reap(&self.mount, identity)
+    }
+
     pub(crate) fn stop(&self, identity: &Identity) -> Result<()> {
+        if let Some(handle) = &identity.native {
+            return cgroup::stop(&self.mount, handle);
+        }
         ensure!(
             matches!(self.observe(identity), Observation::Matching { .. }),
             "task invocation changed; run status and preview again"
@@ -508,6 +541,17 @@ fn invocation_path(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::invocation_path;
+
+    #[test]
+    fn unified_source_is_unambiguous() {
+        let manager = super::Manager {
+            mount: "/sys/fs/cgroup".into(),
+            legacy: false,
+        };
+        assert_eq!(manager.read_group("0::/source:a\n").unwrap(), "/source:a");
+        assert!(manager.read_group("0::/source\ntruncated\n").is_err());
+        assert!(manager.read_group("0::/a\n0::/b\n").is_err());
+    }
 
     #[test]
     fn invocation_path_matches_systemd_label_escaping() {

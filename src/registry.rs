@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 
 use crate::{
-    protocol::{Phase, Registration},
+    protocol::{Identity, Phase, Registration},
     validate_task,
 };
 
@@ -34,6 +34,7 @@ impl Registry {
         );
         let registry = Self(connection);
         registry.read()?;
+        registry.0.execute_batch("CREATE TABLE IF NOT EXISTS cleanup (invocation TEXT PRIMARY KEY NOT NULL, identity TEXT NOT NULL)")?;
         Ok(registry)
     }
 
@@ -59,6 +60,35 @@ impl Registry {
         }
         ensure!(tasks.len() <= crate::MAX_CARDS, "too many registrations");
         Ok(tasks)
+    }
+
+    // A cleanup record grants no card ownership and is never a purge target.
+    // Record it before migration so a crash before Granted cannot orphan a
+    // populated subgroup or permanently reserve a card.
+    pub(crate) fn track_group(&self, identity: &Identity) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO cleanup VALUES (?1, ?2)",
+            params![identity.invocation, serde_json::to_string(identity)?],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn cleanup(&self) -> Result<Vec<Identity>> {
+        let mut query = self.0.prepare("SELECT identity FROM cleanup")?;
+        let mut rows = query.query([])?;
+        let mut groups = Vec::new();
+        while let Some(row) = rows.next()? {
+            groups.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+        }
+        Ok(groups)
+    }
+
+    pub(crate) fn forget_group(&self, identity: &Identity) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM cleanup WHERE invocation=?1",
+            [&identity.invocation],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn insert(&self, task: &Registration) -> Result<()> {

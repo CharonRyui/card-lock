@@ -13,6 +13,7 @@ timeout --kill-after=5s 45s apptainer exec --userns --containall --no-privs --no
         card=$1
         mnt=$(readlink /proc/self/ns/mnt)
         pid=$(readlink /proc/self/ns/pid)
+        source_group=$(grep "^0::" /proc/self/cgroup || :)
         export TEST_LITERAL="literal \$HOME"
         /usr/bin/card-lock status >/dev/null
         for name in first second; do
@@ -22,8 +23,13 @@ timeout --kill-after=5s 45s apptainer exec --userns --containall --no-privs --no
                 test "$(readlink /proc/self/ns/pid)" = "$2"
                 test "$PWD" = "$3"
                 test "$TEST_LITERAL" = "literal \$HOME"
+                if [ -n "$4" ]; then
+                    group=$(grep "^0::" /proc/self/cgroup)
+                    test "${group%/*}" = "${4%/}"
+                    case "${group##*/}" in card-lock-*) ;; *) exit 1 ;; esac
+                fi
                 exit 23
-            '\'' job "$mnt" "$pid" "$PWD" || rc=$?
+            '\'' job "$mnt" "$pid" "$PWD" "$source_group" || rc=$?
             test "$rc" -eq 23
         done
         printf "%s\n" "PASS: two tasks ran in the same existing Apptainer container"

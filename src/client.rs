@@ -78,6 +78,10 @@ pub(crate) fn acquire(request: &RunRequest) -> Result<Acquisition> {
     let stream = connect()?;
     protocol::write(&stream, &Request::Start(request.clone()))?;
     let mut response = reply(&stream)?;
+    if let Reply::Challenge(nonce) = response {
+        (&stream).write_all(&nonce)?;
+        response = reply(&stream)?;
+    }
     if matches!(response, Reply::Attach) {
         let mut files = protocol::receive_fds(&stream, 1)?;
         // Zero means the writer itself, irrespective of PID namespace.

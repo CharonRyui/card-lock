@@ -209,7 +209,7 @@ impl Book {
                     (_, Some(Observation::Ended)) => {
                         "task ended; waiting for all kernel locks to be released"
                     }
-                    _ => "awaiting systemd reconciliation",
+                    _ => "awaiting task cgroup reconciliation",
                 }
                 .into(),
             );
@@ -242,6 +242,26 @@ fn card_path(directory: &Path, card: u32) -> PathBuf {
 }
 
 impl Broker {
+    fn reap_groups(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.registry.is_none() {
+            return;
+        }
+        let Ok(groups) = state.transact(|r| r.cleanup()) else {
+            return;
+        };
+        for group in groups {
+            if state.tasks.iter().any(|task| task.identity == group) {
+                continue;
+            }
+            if matches!(self.manager.reap(&group), Ok(true))
+                && state.transact(|r| r.forget_group(&group)).is_err()
+            {
+                break;
+            }
+        }
+    }
+
     fn reconcile(&self) {
         let tasks = self.state.lock().unwrap().tasks.clone();
         for task in tasks {
@@ -282,6 +302,7 @@ impl Broker {
             }
             state.observations.insert(id.to_owned(), observation);
         }
+        self.reap_groups();
     }
 
     fn start(&self, socket: &UnixStream, peer: libc::ucred, request: RunRequest) -> Result<()> {
@@ -301,6 +322,14 @@ impl Broker {
         let scope = self.manager.prepare(peer, socket, &name)?;
         let registration = {
             let mut state = self.state.lock().unwrap();
+            if scope.identity.native.is_some() {
+                // Keep cleanup and live registrations separate: a crash before
+                // permission to launch must not reserve cards or enable purge.
+                if let Err(e) = state.transact(|r| r.track_group(&scope.identity)) {
+                    let _ = self.manager.reap(&scope.identity);
+                    return Err(e);
+                }
+            }
             let (devices, files): (Vec<_>, Vec<_>) = match state.try_cards(&request.selection)? {
                 Ok(locked) => locked.into_iter().unzip(),
                 Err(conflict) => {
@@ -319,6 +348,37 @@ impl Broker {
                     .to_rfc3339_opts(SecondsFormat::Secs, true),
                 phase: Phase::Starting,
             };
+            if registration.identity.native.is_some() {
+                // No network operations here. Under the book lock, attach and
+                // verify before publishing a Running registration or any grant.
+                // On error, local lock fds drop; cleanup can only attempt rmdir.
+                if let Err(e) = self
+                    .manager
+                    .attach_native(&scope)
+                    .and_then(|()| self.manager.verify_member(&scope))
+                {
+                    eprintln!(
+                        "<4>card-lock daemon: pre-grant attachment failed: pid={} cgroup={:?}: {e:#}; possible unintended migration; no process will be killed or moved back",
+                        peer.pid, scope.identity.group
+                    );
+                    return Err(e);
+                }
+                let mut running = registration;
+                running.phase = Phase::Running;
+                state.transact(|r| r.insert(&running))?;
+                let id = running.identity.invocation.clone();
+                state.held.insert(id.clone(), files);
+                state
+                    .observations
+                    .insert(id.clone(), Observation::Matching { stopping: false });
+                let reply = Reply::Granted {
+                    devices: running.task.devices.clone(),
+                    task_id: id,
+                };
+                state.tasks.push(running);
+                drop(state);
+                return protocol::write(socket, &reply);
+            }
             state.transact(|registry| registry.insert(&registration))?;
             state
                 .held
@@ -547,12 +607,6 @@ pub(crate) fn run() -> Result<()> {
         manager: Manager::new()?,
         state: Mutex::new(Book::open(directory, devices)?),
     });
-    if broker.manager.uses_unified_hierarchy() {
-        // systemd interprets the <4> prefix as journal priority WARNING.
-        eprintln!(
-            "<4>card-lock daemon: warning: on cgroup v2, moving tasks into a task scope may bypass the original container or cgroup resource limits (CPU, memory, and process count). Do not use card-lock run where those limits must be enforced."
-        );
-    }
     // Journal entries block grants until the background pass verifies them.
     let recovery = Arc::clone(&broker);
     thread::spawn(move || {
@@ -617,9 +671,51 @@ fn is_listening(listener: &UnixListener) -> std::io::Result<bool> {
 mod tests {
     use super::*;
 
+    fn private_directory() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn crash_recovery_separates_cleanup_from_card_ownership() {
+        let directory = private_directory();
+        let open = || Book::open(directory.path().to_owned(), vec![0]).unwrap();
+        let mut book = open();
+        let identity = serde_json::from_value(serde_json::json!({
+            "uid": 1000, "gid": 1000, "unit": "card-lock-test", "invocation": "test",
+            "group": "/container/card-lock-test", "native": { "kind": 254, "bytes": [1,2,3,4,5,6,7,8] }
+        })).unwrap();
+        book.transact(|r| r.track_group(&identity)).unwrap();
+        drop(book);
+        let mut book = open();
+        assert!(book.try_card(0).unwrap().is_some());
+        assert!(Broker::selection(&book, &[0]).unwrap().is_empty());
+        assert_eq!(
+            book.registry.as_ref().unwrap().cleanup().unwrap(),
+            vec![identity.clone()]
+        );
+        let running = Registration {
+            identity,
+            task: Task {
+                devices: vec![0],
+                name: "test".into(),
+                estimate: "1m".into(),
+            },
+            started: "test".into(),
+            phase: Phase::Running,
+        };
+        book.transact(|r| r.insert(&running)).unwrap();
+        drop(book); // persisted but the grant may not have reached the client
+        let book = open();
+        assert!(book.try_card(0).unwrap().is_none());
+        assert_eq!(book.tasks[0].identity, running.identity);
+    }
+
     #[test]
     fn check_reports_all_unavailable_requested_devices() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = private_directory();
         let book = Book::open(directory.path().to_owned(), vec![0, 2, 4]).unwrap();
         let hold = |id| {
             locks::lock(&card_path(directory.path(), id), false)

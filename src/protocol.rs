@@ -78,6 +78,8 @@ pub(crate) struct Identity {
     pub(crate) unit: String,
     pub(crate) invocation: String,
     pub(crate) group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) native: Option<crate::cgroup::Handle>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -137,6 +139,7 @@ pub(crate) enum Request {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Reply {
+    Challenge([u8; 32]),
     Attach,
     Granted { devices: Vec<u32>, task_id: String },
     Available,
@@ -253,6 +256,100 @@ impl PeerProcess {
         // SAFETY: successful SO_PEERPIDFD returns a new, owned CLOEXEC descriptor.
         let pidfd = unsafe { File::from_raw_fd(fd) };
         Ok(Some(Self { peer, pidfd }))
+    }
+
+    // Older kernels: pin a candidate first, then require a fresh reply from
+    // that PID/UID while the candidate is still alive. A passed socket alone
+    // cannot authenticate the writer. Never accept a client-supplied PID.
+    pub(crate) fn challenged(stream: &UnixStream, peer: libc::ucred) -> Result<Self> {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, peer.pid, 0u32) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let process = Self {
+            peer,
+            pidfd: unsafe { File::from_raw_fd(fd as RawFd) },
+        };
+        let enabled = 1i32;
+        if unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PASSCRED,
+                (&enabled as *const i32).cast(),
+                size_of_val(&enabled) as _,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut nonce = [0; 32];
+        File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+        write(stream, &Reply::Challenge(nonce))?;
+        let mut reply = [0; 32];
+        let mut data = libc::iovec {
+            iov_base: reply.as_mut_ptr().cast(),
+            iov_len: reply.len(),
+        };
+        let (mut control, capacity) =
+            ancillary(size_of::<libc::ucred>().div_ceil(size_of::<RawFd>()));
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut data;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = capacity as _;
+        let received = unsafe {
+            libc::recvmsg(
+                stream.as_raw_fd(),
+                &mut msg,
+                libc::MSG_CMSG_CLOEXEC | libc::MSG_WAITALL,
+            )
+        };
+        if received < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut sender_matches = false;
+        // Close any unsolicited rights actually delivered (also on truncation).
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET {
+                    match (*cmsg).cmsg_type {
+                        libc::SCM_CREDENTIALS
+                            if (*cmsg).cmsg_len as usize
+                                == libc::CMSG_LEN(size_of::<libc::ucred>() as _) as usize =>
+                        {
+                            let sender =
+                                libc::CMSG_DATA(cmsg).cast::<libc::ucred>().read_unaligned();
+                            sender_matches = sender.pid == peer.pid && sender.uid == peer.uid;
+                        }
+                        libc::SCM_RIGHTS => {
+                            let n = ((*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize)
+                                / size_of::<RawFd>();
+                            for i in 0..n {
+                                drop(File::from_raw_fd(
+                                    libc::CMSG_DATA(cmsg)
+                                        .cast::<RawFd>()
+                                        .add(i)
+                                        .read_unaligned(),
+                                ));
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+        ensure!(
+            received == reply.len() as isize
+                && msg.msg_flags & libc::MSG_CTRUNC == 0
+                && sender_matches
+                && reply == nonce,
+            "task supervisor challenge failed"
+        );
+        process.ensure_alive()?;
+        Ok(process)
     }
 
     pub(crate) fn pid(&self) -> libc::pid_t {
@@ -423,6 +520,43 @@ mod tests {
             serde_json::from_str(&new_message).unwrap(),
             Conflict::Device { unavailable, .. } if unavailable == [0, 2]
         ));
+    }
+
+    #[test]
+    fn old_kernel_challenge_checks_sender_and_nonce() {
+        use std::process::{Command, Stdio};
+        for mode in ["connector", "wrong-nonce", "other-writer"] {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            let peer = credentials(&server).unwrap();
+            server
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let writer = std::thread::spawn(move || {
+                let Reply::Challenge(mut nonce) = read(&client).unwrap() else {
+                    panic!()
+                };
+                if mode == "wrong-nonce" {
+                    nonce[0] ^= 1;
+                }
+                if mode == "other-writer" {
+                    let mut child = Command::new("/bin/cat")
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::from(std::os::fd::OwnedFd::from(client)))
+                        .spawn()
+                        .unwrap();
+                    child.stdin.take().unwrap().write_all(&nonce).unwrap();
+                    assert!(child.wait().unwrap().success());
+                } else {
+                    client.write_all(&nonce).unwrap();
+                }
+            });
+            assert_eq!(
+                PeerProcess::challenged(&server, peer).is_ok(),
+                mode == "connector",
+                "{mode}"
+            );
+            writer.join().unwrap();
+        }
     }
 
     #[test]

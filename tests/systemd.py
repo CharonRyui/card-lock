@@ -115,7 +115,13 @@ with tempfile.TemporaryDirectory(prefix="card-lock-test-") as tmp:
     assert result.stderr.splitlines() == ['card-lock: [STARTING] "normal"  |  cards: 0, 2'], result
     values = result.stdout.splitlines()
     assert values[:3] == [tmp, 'literal $HOME', '${HOME}'], result.stdout
-    assert any(re.search(r'/card-lock-[A-Za-z0-9]+\.scope$', line) for line in values[3:]), values
+    source = next((line for line in pathlib.Path('/proc/self/cgroup').read_text().splitlines()
+                   if line.startswith('0::')), None)
+    if source is not None:
+        assert any(re.fullmatch(re.escape(source.rstrip('/')) + r'/card-lock-[A-Za-z0-9]+', line)
+                   for line in values[3:]), (source, values)
+    else:
+        assert any(re.search(r'/card-lock-[A-Za-z0-9]+\.scope$', line) for line in values[3:]), values
     until(lambda: available('0,2'))
     status = subprocess.run([BINARY, 'status'], capture_output=True, text=True, check=True, timeout=10)
     assert 'STARTED (UTC)' in status.stdout and '\x1b' not in status.stdout

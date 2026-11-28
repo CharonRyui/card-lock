@@ -1,5 +1,7 @@
 # 在调用者的命名空间内启动，用 scope 跟踪任务
 
+后续变更：v2 启动与跟踪路径已由 [ADR 0005](0005-v2-source-subgroup.md) 取代。
+
 常驻 Apptainer 的调用者必须在原容器内运行训练，宿主机 systemd 用户服务启动的命令无法继承该环境。客户端改为直接启动监督进程和训练命令，daemon 通过用户级 scope 跟踪任务。在 cgroup v1 和没有 `SO_PEERPIDFD` 的内核上，宿主机 helper 以提交账号打开任务组的 `cgroup.procs`，监督进程写入 `0` 将自身入组。
 
 cgroup v2 不允许非特权进程自行跨未委派的共同祖先迁移。内核支持 `SO_PEERPIDFD` 时，daemon 从 socket 取得监督进程的身份和存活句柄，以提交账号请求 systemd 用户管理器创建包含该进程的 scope。需要跨委派边界时，由 systemd 按 UID 校验并协调迁移。daemon 不以 root 写入对端 PID，也不交付 root 权限的描述符。失败则不放行任务。

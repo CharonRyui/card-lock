@@ -18,7 +18,7 @@ AmbientCapabilities=CAP_SETUID CAP_SETGID
 ProtectSystem=strict
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
-# The unprivileged attachment opener needs a writable cgroup mount.
+# The daemon creates v2 subgroups here; v1 uses the unprivileged opener.
 ReadWritePaths=/run/card-lock /sys/fs/cgroup
 PrivateTmp=yes
 RestrictAddressFamilies=AF_UNIX
