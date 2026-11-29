@@ -103,6 +103,20 @@ cgroup v2 上，宿主机 daemon 在监督进程的原组下面创建任务子�
 
 写入 `cgroup.procs` 只能使用数字 PID；监督进程恰在写前退出时仍有误迁其他进程的窗口。若入组核验失败，训练不放行、释放本次预留锁，journal 记录 warning；不自动搬回或杀进程。非空异常组不参与 purge，等组变空才尝试删除。若被误迁者原属另一容器，其实际限额和后续由哪个容器清理都可能改变。
 
+## 任务日志
+
+```bash
+sudo journalctl -u card-lock.service -g '^card-lock task ' -o cat
+```
+
+每条任务日志以 `card-lock task ` 开头，后接一条 JSON 记录，包含任务 ID、名称、提交 UID 和本次分配的全部卡号。同一次分配的事件可用 `task_id` 关联：
+
+- `allocated`：锁已取得并写入登记库；不代表用户命令已启动。
+- `released`：daemon 已确认任务组退出，移除登记并释放锁。重启恢复后仍可记录释放事件，但不会重记分配。
+- `stop_requested` / `stop_request_failed`：停止请求已发出或发送失败；`source` 区分任务所有者（`owner`）和管理员清退（`purge`）。发出停止请求不代表锁已释放。
+
+任务日志不记录用户命令、环境或退出码，也不记录等卡轮询。日志尽力写入，保留期限由 systemd journal 配置决定；分卡恢复仍以登记库为准。
+
 ## 恢复与验收
 
 `sudo systemctl restart card-lock.service` 只重启 daemon，不停止任务。daemon 恢复登记后重新取得 `flock`。只要登记还在，即使 daemon 崩溃期间内核锁已经释放，也不会重新分配给其他任务；只有确认任务组已退出，才删除登记并释放锁。注册库不可用时会停发全部纳管卡，`journalctl -u card-lock.service` 可查看原因；不要靠删除状态库或锁文件来恢复。

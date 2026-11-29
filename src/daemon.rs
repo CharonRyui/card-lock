@@ -21,6 +21,9 @@ use crate::protocol::{
 use crate::registry::Registry;
 use crate::{parse_devices, validate_devices, validate_request};
 
+mod journal;
+use journal::{TaskEvent, task_event};
+
 const DIRECTORY: &str = "/run/card-lock";
 const MAX_CONNECTIONS: usize = 32;
 const REVIEW_INTERVAL: Duration = Duration::from_secs(2);
@@ -299,6 +302,7 @@ impl Broker {
                     .retain(|current| &current.identity.invocation != id);
                 state.observations.remove(id);
                 state.held.remove(id);
+                task_event(&task, TaskEvent::Released);
                 continue;
             }
             state.observations.insert(id.to_owned(), observation);
@@ -373,6 +377,7 @@ impl Broker {
                 .observations
                 .insert(id.clone(), Observation::Matching { stopping: false });
             state.tasks.push(registration.clone());
+            task_event(&registration, TaskEvent::Allocated);
             registration
         };
         #[cfg(not(feature = "cgroup-v2"))]
@@ -411,7 +416,7 @@ impl Broker {
     }
 
     fn stop_task(&self, peer: libc::ucred, task_id: &str) -> Result<()> {
-        let identity = self
+        let task = self
             .state
             .lock()
             .unwrap()
@@ -423,9 +428,14 @@ impl Broker {
                     && task.phase == Phase::Running
             })
             .context("no running task with that ID for this account")?
-            .identity
             .clone();
-        self.manager.stop(&identity)
+        self.request_stop(&task, "owner")
+    }
+
+    fn request_stop(&self, task: &Registration, source: &str) -> Result<()> {
+        let result = self.manager.stop(&task.identity);
+        task_event(task, TaskEvent::Stop { source, result: &result });
+        result
     }
 
     fn selection(state: &Book, devices: &[u32]) -> Result<Vec<Registration>> {
@@ -504,7 +514,7 @@ impl Broker {
         // If one request fails after others succeed, report the partial result.
         let mut failures = Vec::new();
         for task in &tasks {
-            if let Err(error) = self.manager.stop(&task.identity) {
+            if let Err(error) = self.request_stop(task, "purge") {
                 failures.push(format!("{}: {error}", task.identity.unit));
             }
         }
@@ -596,7 +606,7 @@ pub(crate) fn run() -> Result<()> {
         manager: Manager::new()?,
         state: Mutex::new(Book::open(directory, devices)?),
     });
-    // Journal entries block grants until the background pass verifies them.
+    // Persisted registrations block grants until the background pass verifies them.
     let recovery = Arc::clone(&broker);
     thread::spawn(move || {
         loop {

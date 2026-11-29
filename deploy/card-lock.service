@@ -9,6 +9,7 @@ User=root
 Group=root
 EnvironmentFile=/etc/card-lock.conf
 ExecStart=/usr/local/bin/card-lock daemon
+StandardError=journal
 Restart=on-failure
 RestartSec=1s
 UMask=0077
