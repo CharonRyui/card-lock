@@ -55,6 +55,7 @@ pub(crate) enum Action {
     },
     #[command(hide = true)]
     Daemon,
+    #[cfg(not(feature = "cgroup-v2"))]
     #[command(name = "__open-attachment", hide = true)]
     OpenAttachment { path: std::path::PathBuf },
 }

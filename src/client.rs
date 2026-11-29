@@ -78,10 +78,12 @@ pub(crate) fn acquire(request: &RunRequest) -> Result<Acquisition> {
     let stream = connect()?;
     protocol::write(&stream, &Request::Start(request.clone()))?;
     let mut response = reply(&stream)?;
+    #[cfg(feature = "cgroup-v2")]
     if let Reply::Challenge(nonce) = response {
         (&stream).write_all(&nonce)?;
         response = reply(&stream)?;
     }
+    #[cfg(not(feature = "cgroup-v2"))]
     if matches!(response, Reply::Attach) {
         let mut files = protocol::receive_fds(&stream, 1)?;
         // Zero means the writer itself, irrespective of PID namespace.
@@ -96,7 +98,9 @@ pub(crate) fn acquire(request: &RunRequest) -> Result<Acquisition> {
     let (devices, task_id) = match response {
         Reply::Granted { devices, task_id } => (devices, task_id),
         Reply::Unavailable(conflict) => return Ok(Acquisition::Unavailable(conflict)),
-        _ => bail!("invalid task launch permit; check daemon and client versions"),
+        _ => bail!(
+            "invalid task launch permit; check daemon and client versions and cgroup features"
+        ),
     };
     crate::validate_devices(&devices)?;
     ensure!(

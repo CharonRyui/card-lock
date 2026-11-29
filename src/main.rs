@@ -1,3 +1,4 @@
+#[cfg(feature = "cgroup-v2")]
 mod cgroup;
 mod cli;
 mod client;
@@ -18,6 +19,12 @@ use anyhow::{Context, Result, bail, ensure};
 use cli::{Action, Cli};
 
 use protocol::{MAX_CARDS, RunRequest, Task};
+
+#[cfg(all(feature = "cgroup-v1", feature = "cgroup-v2"))]
+compile_error!("features cgroup-v1 and cgroup-v2 are mutually exclusive");
+#[cfg(not(any(feature = "cgroup-v1", feature = "cgroup-v2")))]
+compile_error!("enable one of the cgroup-v1 or cgroup-v2 features");
+
 const ERROR: u8 = 125;
 const BUSY: u8 = 75;
 
@@ -68,6 +75,7 @@ fn entry(action: Action) -> Result<u8> {
             daemon::run()?;
             Ok(0)
         }
+        #[cfg(not(feature = "cgroup-v2"))]
         Action::OpenAttachment { path } => {
             ensure!(
                 unsafe { libc::geteuid() } != 0,

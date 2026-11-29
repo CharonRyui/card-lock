@@ -9,10 +9,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 
 use crate::manager::Observation;
-use crate::protocol::Identity;
+use crate::protocol::{Identity, NativeHandle};
 
 // kernfs encodes its 64-bit node ID in two u32 words. The header and trailing
 // bytes must be contiguous to pass a variable-length Linux struct file_handle.
@@ -23,13 +22,7 @@ struct RawHandle {
     bytes: [u8; 8],
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Handle {
-    kind: i32,
-    bytes: [u8; 8],
-}
-
-impl Handle {
+impl NativeHandle {
     fn capture(dir: &File) -> Result<Self> {
         let mut raw = RawHandle {
             len: 8,
@@ -99,7 +92,7 @@ fn open_at(dir: &File, name: &CStr, flags: i32) -> io::Result<File> {
 
 pub(crate) struct Group {
     dir: File,
-    pub(crate) handle: Handle,
+    pub(crate) handle: NativeHandle,
 }
 
 impl Group {
@@ -118,14 +111,14 @@ impl Group {
                 meta.uid() == 0 && meta.mode() & 0o022 == 0 && !populated(&dir)?,
                 "new task cgroup is not an empty daemon-owned directory"
             );
-            let handle = Handle::capture(&dir)?;
+            let handle = NativeHandle::capture(&dir)?;
             // Verify host capabilities and exportfs support before moving any process.
             let reopened = handle
                 .open(mount)
                 .context("reopening task cgroup by kernel handle")?
                 .context("new task cgroup disappeared")?;
             ensure!(
-                Handle::capture(&reopened)? == handle,
+                NativeHandle::capture(&reopened)? == handle,
                 "new task cgroup identity mismatch"
             );
             Ok(Self { dir, handle })
@@ -154,7 +147,7 @@ fn populated(dir: &File) -> Result<bool> {
         .context("missing cgroup population status")
 }
 
-pub(crate) fn observe(mount: &Path, handle: &Handle) -> Observation {
+pub(crate) fn observe(mount: &Path, handle: &NativeHandle) -> Observation {
     match handle.open(mount) {
         Ok(None) => Observation::Ended,
         Ok(Some(dir)) => match populated(&dir) {
@@ -166,7 +159,7 @@ pub(crate) fn observe(mount: &Path, handle: &Handle) -> Observation {
     }
 }
 
-pub(crate) fn stop(mount: &Path, handle: &Handle) -> Result<()> {
+pub(crate) fn stop(mount: &Path, handle: &NativeHandle) -> Result<()> {
     let dir = handle
         .open(mount)?
         .context("registered task cgroup disappeared")?;
@@ -196,7 +189,7 @@ pub(crate) fn reap(mount: &Path, identity: &Identity) -> Result<bool> {
         "task cgroup path changed; leaving untouched"
     );
     ensure!(
-        Handle::capture(&File::open(&path)?)? == *handle,
+        NativeHandle::capture(&File::open(&path)?)? == *handle,
         "task cgroup identity changed"
     );
     match fs::remove_dir(path) {

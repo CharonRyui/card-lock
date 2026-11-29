@@ -6,6 +6,8 @@
 
 目标机需要 Linux、systemd **249+**（不依赖 `ExitType=cgroup`）。仅 cgroup v1 的新任务需要可用的 systemd 用户管理器。cgroup v1 要求目标系统仍启用 legacy 层级；上游 systemd 258 已移除 cgroup v1 支持。先检查 `systemctl --version`，并在目标机验收。
 
+每个二进制只包含一个 cgroup 后端：Cargo 默认启用 `cgroup-v2`；要构建 v1，请使用 `--no-default-features --features cgroup-v1`。同时启用或同时禁用两个后端会报构建错误。daemon 启动时检查所选层级是否可用，不会回退到另一版本。宿主机与容器内的客户端建议使用同一构建产物。切换后端前，请先暂停提交并排空现有任务。
+
 ARM64 构建机需要 Rust 1.85+、Zig 和 `cargo-zigbuild`。直接从 Cargo 交叉编译，生成静态链接的 Linux ARM64 二进制：
 
 ```bash
@@ -14,7 +16,9 @@ rustup target add aarch64-unknown-linux-musl
 cargo zigbuild --release --locked --target aarch64-unknown-linux-musl
 ```
 
-把 `target/aarch64-unknown-linux-musl/release/card-lock` 和 `deploy/` 复制到目标机，再执行：
+上述命令构建 v2。也可以用 `just build-ascend cgroup-v1` 或 `just build-ascend cgroup-v2` 选择后端并设置昇腾可见设备变量的默认值；`just build-nvidia` 同样接受后端参数，省略时默认为 v2。两种后端的产物分别位于各自的 `target/<vendor>/<cgroup-feature>/` 目录。
+
+使用上面的 Cargo 命令时，把 `target/aarch64-unknown-linux-musl/release/card-lock` 和 `deploy/` 复制到目标机，再执行：
 
 ```bash
 getent group card-lock >/dev/null || sudo groupadd --system card-lock
@@ -104,7 +108,8 @@ cgroup v2 上，宿主机 daemon 在监督进程的原组下面创建任务子�
 `sudo systemctl restart card-lock.service` 只重启 daemon，不停止任务。daemon 恢复登记后重新取得 `flock`。只要登记还在，即使 daemon 崩溃期间内核锁已经释放，也不会重新分配给其他任务；只有确认任务组已退出，才删除登记并释放锁。注册库不可用时会停发全部纳管卡，`journalctl -u card-lock.service` 可查看原因；不要靠删除状态库或锁文件来恢复。
 
 ```bash
-cargo test --locked
+cargo test --locked  # cgroup v2
+cargo test --locked --no-default-features --features cgroup-v1
 # 部署后，以普通用户在 0、2 为空闲测试卡且 99 未纳管时运行；不需要实际加速卡工作负载。
 python3 tests/systemd.py /usr/local/bin/card-lock
 # 用同一个容器跑两个任务，检查工作目录、环境和命名空间；指定一张空闲测试卡。

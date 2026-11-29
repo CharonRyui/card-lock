@@ -242,6 +242,7 @@ fn card_path(directory: &Path, card: u32) -> PathBuf {
 }
 
 impl Broker {
+    #[cfg(feature = "cgroup-v2")]
     fn reap_groups(&self) {
         let mut state = self.state.lock().unwrap();
         if state.registry.is_none() {
@@ -302,6 +303,7 @@ impl Broker {
             }
             state.observations.insert(id.to_owned(), observation);
         }
+        #[cfg(feature = "cgroup-v2")]
         self.reap_groups();
     }
 
@@ -322,13 +324,11 @@ impl Broker {
         let scope = self.manager.prepare(peer, socket, &name)?;
         let registration = {
             let mut state = self.state.lock().unwrap();
-            if scope.identity.native.is_some() {
-                // Keep cleanup and live registrations separate: a crash before
-                // permission to launch must not reserve cards or enable purge.
-                if let Err(e) = state.transact(|r| r.track_group(&scope.identity)) {
-                    let _ = self.manager.reap(&scope.identity);
-                    return Err(e);
-                }
+            #[cfg(feature = "cgroup-v2")]
+            // A crash before permission to launch must not reserve cards or enable purge.
+            if let Err(e) = state.transact(|r| r.track_group(&scope.identity)) {
+                let _ = self.manager.reap(&scope.identity);
+                return Err(e);
             }
             let (devices, files): (Vec<_>, Vec<_>) = match state.try_cards(&request.selection)? {
                 Ok(locked) => locked.into_iter().unzip(),
@@ -337,6 +337,20 @@ impl Broker {
                     return protocol::write(socket, &Reply::Unavailable(conflict));
                 }
             };
+            #[cfg(feature = "cgroup-v2")]
+            // No network operations here. Attach and verify under the book lock
+            // before publishing a registration. On error, the local lock fds drop.
+            if let Err(e) = self
+                .manager
+                .attach_native(&scope)
+                .and_then(|()| self.manager.verify_member(&scope))
+            {
+                eprintln!(
+                    "<4>card-lock daemon: pre-grant attachment failed: pid={} cgroup={:?}: {e:#}; possible unintended migration; no process will be killed or moved back",
+                    peer.pid, scope.identity.group
+                );
+                return Err(e);
+            }
             let registration = Registration {
                 identity: scope.identity.clone(),
                 task: Task {
@@ -346,77 +360,52 @@ impl Broker {
                 },
                 started: DateTime::<Utc>::from(std::time::SystemTime::now())
                     .to_rfc3339_opts(SecondsFormat::Secs, true),
+                #[cfg(feature = "cgroup-v2")]
+                phase: Phase::Running,
+                #[cfg(not(feature = "cgroup-v2"))]
                 phase: Phase::Starting,
             };
-            if registration.identity.native.is_some() {
-                // No network operations here. Under the book lock, attach and
-                // verify before publishing a Running registration or any grant.
-                // On error, local lock fds drop; cleanup can only attempt rmdir.
-                if let Err(e) = self
-                    .manager
-                    .attach_native(&scope)
-                    .and_then(|()| self.manager.verify_member(&scope))
-                {
-                    eprintln!(
-                        "<4>card-lock daemon: pre-grant attachment failed: pid={} cgroup={:?}: {e:#}; possible unintended migration; no process will be killed or moved back",
-                        peer.pid, scope.identity.group
-                    );
-                    return Err(e);
-                }
-                let mut running = registration;
-                running.phase = Phase::Running;
-                state.transact(|r| r.insert(&running))?;
-                let id = running.identity.invocation.clone();
-                state.held.insert(id.clone(), files);
-                state
-                    .observations
-                    .insert(id.clone(), Observation::Matching { stopping: false });
-                let reply = Reply::Granted {
-                    devices: running.task.devices.clone(),
-                    task_id: id,
-                };
-                state.tasks.push(running);
-                drop(state);
-                return protocol::write(socket, &reply);
-            }
             state.transact(|registry| registry.insert(&registration))?;
+            let id = &registration.identity.invocation;
+            state.held.insert(id.clone(), files);
+            #[cfg(feature = "cgroup-v2")]
             state
-                .held
-                .insert(registration.identity.invocation.clone(), files);
+                .observations
+                .insert(id.clone(), Observation::Matching { stopping: false });
             state.tasks.push(registration.clone());
             registration
         };
-        if let Some(attachment) = scope.attachment() {
+        #[cfg(not(feature = "cgroup-v2"))]
+        {
             protocol::write(socket, &Reply::Attach)?;
-            protocol::send_fds(socket, b"L", &[attachment.as_raw_fd()])?;
+            protocol::send_fds(socket, b"L", &[scope.attachment().as_raw_fd()])?;
             ensure!(
                 matches!(protocol::read(socket)?, Request::Attached),
                 "expected task scope attachment"
             );
+            self.manager.verify_member(&scope)?;
+            let mut state = self.state.lock().unwrap();
+            let index = state
+                .tasks
+                .iter()
+                .position(|task| {
+                    task.identity == registration.identity && task.phase == Phase::Starting
+                })
+                .context("registration changed before launch")?;
+            state.transact(|registry| {
+                registry.set_phase(std::slice::from_ref(&registration), Phase::Running)
+            })?;
+            state.tasks[index].phase = Phase::Running;
+            state.observations.insert(
+                registration.identity.invocation.clone(),
+                Observation::Matching { stopping: false },
+            );
         }
-        self.manager.verify_member(&scope)?;
-        let mut state = self.state.lock().unwrap();
-        let index = state
-            .tasks
-            .iter()
-            .position(|task| {
-                task.identity == registration.identity && task.phase == Phase::Starting
-            })
-            .context("registration changed before launch")?;
-        state.transact(|registry| {
-            registry.set_phase(std::slice::from_ref(&registration), Phase::Running)
-        })?;
-        state.tasks[index].phase = Phase::Running;
-        let task_id = registration.identity.invocation;
-        state
-            .observations
-            .insert(task_id.clone(), Observation::Matching { stopping: false });
-        drop(state);
         protocol::write(
             socket,
             &Reply::Granted {
                 devices: registration.task.devices,
-                task_id,
+                task_id: registration.identity.invocation,
             },
         )
     }
@@ -678,6 +667,7 @@ mod tests {
         dir
     }
 
+    #[cfg(feature = "cgroup-v2")]
     #[test]
     fn crash_recovery_separates_cleanup_from_card_ownership() {
         let directory = private_directory();

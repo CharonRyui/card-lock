@@ -3,10 +3,11 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 
-use crate::{
-    protocol::{Identity, Phase, Registration},
-    validate_task,
-};
+#[cfg(feature = "cgroup-v2")]
+use crate::protocol::Identity;
+#[cfg(not(feature = "cgroup-v2"))]
+use crate::protocol::Phase;
+use crate::{protocol::Registration, validate_task};
 
 pub(crate) struct Registry(Connection);
 
@@ -34,6 +35,7 @@ impl Registry {
         );
         let registry = Self(connection);
         registry.read()?;
+        #[cfg(feature = "cgroup-v2")]
         registry.0.execute_batch("CREATE TABLE IF NOT EXISTS cleanup (invocation TEXT PRIMARY KEY NOT NULL, identity TEXT NOT NULL)")?;
         Ok(registry)
     }
@@ -65,6 +67,7 @@ impl Registry {
     // A cleanup record grants no card ownership and is never a purge target.
     // Record it before migration so a crash before Granted cannot orphan a
     // populated subgroup or permanently reserve a card.
+    #[cfg(feature = "cgroup-v2")]
     pub(crate) fn track_group(&self, identity: &Identity) -> Result<()> {
         self.0.execute(
             "INSERT INTO cleanup VALUES (?1, ?2)",
@@ -73,6 +76,7 @@ impl Registry {
         Ok(())
     }
 
+    #[cfg(feature = "cgroup-v2")]
     pub(crate) fn cleanup(&self) -> Result<Vec<Identity>> {
         let mut query = self.0.prepare("SELECT identity FROM cleanup")?;
         let mut rows = query.query([])?;
@@ -83,6 +87,7 @@ impl Registry {
         Ok(groups)
     }
 
+    #[cfg(feature = "cgroup-v2")]
     pub(crate) fn forget_group(&self, identity: &Identity) -> Result<()> {
         self.0.execute(
             "DELETE FROM cleanup WHERE invocation=?1",
@@ -99,6 +104,7 @@ impl Registry {
         Ok(())
     }
 
+    #[cfg(not(feature = "cgroup-v2"))]
     pub(crate) fn set_phase(&mut self, tasks: &[Registration], phase: Phase) -> Result<()> {
         let tx = self.0.transaction()?;
         for task in tasks {

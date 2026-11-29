@@ -79,7 +79,14 @@ pub(crate) struct Identity {
     pub(crate) invocation: String,
     pub(crate) group: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) native: Option<crate::cgroup::Handle>,
+    pub(crate) native: Option<NativeHandle>,
+}
+
+// Shared wire and registry format, even in builds without the native backend.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct NativeHandle {
+    pub(crate) kind: i32,
+    pub(crate) bytes: [u8; 8],
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -226,11 +233,13 @@ pub(crate) fn credentials(stream: &UnixStream) -> io::Result<libc::ucred> {
 
 // The kernel associates this handle with the original socket connector,
 // even if a copy of the client socket has since been passed elsewhere.
+#[cfg(feature = "cgroup-v2")]
 pub(crate) struct PeerProcess {
     peer: libc::ucred,
     pidfd: File,
 }
 
+#[cfg(feature = "cgroup-v2")]
 impl PeerProcess {
     pub(crate) fn open(stream: &UnixStream, peer: libc::ucred) -> io::Result<Option<Self>> {
         let mut fd: RawFd = -1;
@@ -402,6 +411,7 @@ fn ancillary(count: usize) -> (Vec<usize>, usize) {
     (vec![0; capacity.div_ceil(size_of::<usize>())], capacity)
 }
 
+#[cfg(not(feature = "cgroup-v2"))]
 pub(crate) fn send_fds(socket: &impl AsRawFd, message: &[u8], fds: &[RawFd]) -> io::Result<()> {
     let (mut control, capacity) = ancillary(fds.len());
     let mut data = libc::iovec {
@@ -437,6 +447,7 @@ pub(crate) fn send_fds(socket: &impl AsRawFd, message: &[u8], fds: &[RawFd]) -> 
     }
 }
 
+#[cfg(not(feature = "cgroup-v2"))]
 pub(crate) fn receive_fds(socket: &UnixStream, count: usize) -> Result<Vec<File>> {
     ensure!(
         (1..=MAX_CARDS).contains(&count),
@@ -522,6 +533,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "cgroup-v2")]
     #[test]
     fn old_kernel_challenge_checks_sender_and_nonce() {
         use std::process::{Command, Stdio};
@@ -559,6 +571,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "cgroup-v2"))]
     #[test]
     fn a_transferred_descriptor_preserves_the_kernel_lock_until_last_close() {
         let file = tempfile::NamedTempFile::new().unwrap();
